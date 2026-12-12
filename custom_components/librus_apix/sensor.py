@@ -19,6 +19,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_point_in_time
+from homeassistant.helpers.json import json_bytes
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util, slugify
@@ -111,6 +112,40 @@ def _grade_average_percent(grades: list[dict]) -> float | None:
     return round(points_sum * 100 / max_sum, 2) if max_sum else None
 
 
+# Limit recordera HA to 16 KB na atrybuty encji; zostawiamy zapas na reszte
+# atrybutow i narzut serializacji.
+_ATTRS_BUDGET = 15_000
+
+
+def _fit_list(
+    items: list[Any],
+    base_attrs: dict[str, Any],
+    key: str,
+    budget: int = _ATTRS_BUDGET,
+    priority: Callable[[Any], Any] | None = None,
+) -> tuple[list[Any], bool]:
+    """Wybierz tyle pozycji z `items`, by atrybuty z `key` zmiescily sie w `budget`.
+
+    `items` w kolejnosci waznosci (najblizsze/najnowsze pierwsze) albo z funkcja
+    `priority` (mniejsza wartosc = wazniejsze); wynik zachowuje oryginalna
+    kolejnosc. `base_attrs` to pozostale atrybuty (razem z flaga `*_truncated`),
+    liczone ze `key: []`. Rozmiar mierzony `json_bytes` (to samo, co recorder).
+    Zwraca (pozycje, czy cos obcieto).
+    """
+    order = list(range(len(items)))
+    if priority is not None:
+        order.sort(key=lambda i: priority(items[i]))
+    used = len(json_bytes({**base_attrs, key: []}))
+    kept: set[int] = set()
+    for i in order:
+        size = len(json_bytes(items[i])) + 2  # przecinek + zapas
+        if used + size > budget:
+            break
+        kept.add(i)
+        used += size
+    return [items[i] for i in sorted(kept)], len(kept) < len(items)
+
+
 # ---------------------------------------------------------------------------
 # value_fn / attrs_fn for static sensors
 # ---------------------------------------------------------------------------
@@ -194,8 +229,7 @@ def _attrs_messages(data: dict[str, Any]) -> dict[str, Any]:
     # Full list (up to 10) for consistent counters with native_value;
     # the displayed "messages" list is limited to 5.
     all_msgs = data.get("messages", [])
-    return {
-        "messages": [
+    views = [
             {
                 "sender": m["author"],
                 "title": m["title"],
@@ -207,14 +241,18 @@ def _attrs_messages(data: dict[str, Any]) -> dict[str, Any]:
                 "href": m.get("href", ""),
             }
             for m in all_msgs[:10]
-        ],
+    ]
+    attrs = {
         "unread_count": sum(1 for m in all_msgs if m.get("unread", False)),
         "undismissed_count": sum(
             1 for m in all_msgs
             if m.get("unread", False) and not m.get("notification_dismissed", False)
         ),
         "has_new_messages": any(is_recent(m.get("date", "")) for m in all_msgs),
+        "messages_truncated": False,
     }
+    shown, truncated = _fit_list(views, attrs, "messages")
+    return {"messages": shown, **attrs, "messages_truncated": truncated or len(all_msgs) > 10}
 
 
 # Pola wpisu terminarza wystawiane w atrybutach sensora. Pomijamy `href`,
@@ -300,6 +338,7 @@ def _attrs_schedule(data: dict[str, Any]) -> dict[str, Any]:
 # Tematy lekcji: lista od najnowszej w budzecie bajtow + ostatni temat per
 # przedmiot; temat przycinany (opisy potrafia miec kilkaset znakow).
 _TOPICS_LESSONS_BUDGET = 10_000
+_TOPICS_BY_SUBJECT_BUDGET = 4_000
 _TOPIC_MAX = 200
 
 
@@ -315,23 +354,26 @@ def _val_lesson_topics(data: dict[str, Any]) -> StateType:
 
 def _attrs_lesson_topics(data: dict[str, Any]) -> dict[str, Any]:
     lessons = data.get("lesson_topics") or []  # od najnowszej
-    by_subject: dict[str, str] = {}
+    latest_per_subject: dict[str, str] = {}
     for l in lessons:
-        by_subject.setdefault(l.get("subject", ""), _short_topic(l.get("topic") or ""))
-    shown: list[dict[str, Any]] = []
-    used = 0
-    for l in lessons:
-        view = dict(l, topic=_short_topic(l.get("topic") or ""))
-        size = len(json.dumps(view, ensure_ascii=False).encode())
-        if used + size > _TOPICS_LESSONS_BUDGET:
-            break
-        shown.append(view)
-        used += size
-    return {
-        "lessons": shown,
-        "lessons_truncated": len(shown) < len(lessons),
+        latest_per_subject.setdefault(l.get("subject", ""), _short_topic(l.get("topic") or ""))
+    # Ostatni temat per przedmiot dostaje osobny, maly budzet (najnowsze
+    # przedmioty pierwsze), reszta idzie na liste lekcji.
+    pairs, subjects_truncated = _fit_list(
+        list(latest_per_subject.items()),
+        {"lessons": [], "lessons_truncated": False, "by_subject_truncated": False},
+        "by_subject",
+        budget=_TOPICS_BY_SUBJECT_BUDGET,
+    )
+    by_subject = dict(pairs)
+    base = {
+        "lessons_truncated": False,
         "by_subject": by_subject,
+        "by_subject_truncated": subjects_truncated,
     }
+    views = [dict(l, topic=_short_topic(l.get("topic") or "")) for l in lessons]
+    shown, truncated = _fit_list(views, base, "lessons", budget=_TOPICS_LESSONS_BUDGET)
+    return {"lessons": shown, **base, "lessons_truncated": truncated}
 
 
 # Uwagi: 20 najnowszych, tresc przycinana — limit 16 KB recordera.
@@ -355,16 +397,18 @@ def _compact_note(n: dict[str, Any]) -> dict[str, Any]:
 def _attrs_notes(data: dict[str, Any]) -> dict[str, Any]:
     notes = data.get("notes") or []  # od najnowszej
     kinds = [n.get("kind") for n in notes]
-    shown = [_compact_note(n) for n in notes[:_NOTES_ATTR_MAX]]
-    return {
-        "notes": shown,
-        "notes_truncated": len(shown) < len(notes),
+    views = [_compact_note(n) for n in notes[:_NOTES_ATTR_MAX]]
+    base = {
+        "notes_truncated": False,
         "count": len(notes),
         "positive": kinds.count("positive"),
         "negative": kinds.count("negative"),
         "neutral": kinds.count("neutral"),
-        "latest": shown[0] if shown else None,
+        # `latest` dubluje pierwsza uwage — liczy sie do budzetu bazy.
+        "latest": views[0] if views else None,
     }
+    shown, _ = _fit_list(views, base, "notes")
+    return {"notes": shown, **base, "notes_truncated": len(shown) < len(notes)}
 
 
 # Zachowanie: ocena (tekst) i osobny sensor punktow — stan liczbowy i tekstowy
@@ -401,16 +445,16 @@ def _attrs_behavior_points(data: dict[str, Any]) -> dict[str, Any]:
     points = [
         e.get("points") or 0 for e in entries if e.get("semester") == semester
     ]
-    shown = entries[:_BEHAVIOR_ENTRIES_MAX]
-    return {
+    base = {
         "points_start": behavior.get("points_start"),
         "points_sem1": behavior.get("points_sem1"),
         "points_sem2": behavior.get("points_sem2"),
         "positive_sum": sum(p for p in points if p > 0),
         "negative_sum": sum(p for p in points if p < 0),
-        "entries": shown,
-        "entries_truncated": len(shown) < len(entries),
+        "entries_truncated": False,
     }
+    shown, _ = _fit_list(entries[:_BEHAVIOR_ENTRIES_MAX], base, "entries")
+    return {**base, "entries": shown, "entries_truncated": len(shown) < len(entries)}
 
 
 # Pola zadania domowego wystawiane w atrybutach (bez href/due_date_raw).
@@ -440,30 +484,37 @@ def _attrs_homework(data: dict[str, Any]) -> dict[str, Any]:
     def _due_within(days: int) -> int:
         return sum(1 for h in items if _within(h.get("due_date"), days))
 
-    shown = [
+    views = [
         {**{k: h.get(k) for k in _HOMEWORK_ATTR_FIELDS},
          "days_until": days_until(h.get("due_date")),
          **({"source": h["source"]} if h.get("source") else {})}
         for h in items
     ]
-    attrs = {
-        "homework": shown,
+    base = {
         "count": len(items),
         "by_subject": by_subject,
         "due_in_3_days": _due_within(3),
         "due_in_7_days": _due_within(7),
         "content_truncated": False,
+        "homework_truncated": False,
     }
+    # Sama lista: najblizsze terminy pierwsze (bez tresci), reszta przycieta.
+    shown, truncated = _fit_list(
+        views, base, "homework", priority=lambda v: v.get("due_date") or ""
+    )
+    kept = {id(v) for v in shown}
+    pairs = [(v, h) for v, h in zip(views, items) if id(v) in kept]
+    attrs = {"homework": shown, **base, "homework_truncated": truncated}
     # Tresc od najblizszych terminow, dopoki miesci sie w budzecie.
-    used = len(json.dumps(attrs, ensure_ascii=False).encode())
-    for view, h in zip(shown, items):
+    used = len(json_bytes(attrs))
+    for view, h in pairs:
         content = h.get("content") or ""
         if not content:
             continue
         if len(content) > _HOMEWORK_CONTENT_MAX:
             content = content[: _HOMEWORK_CONTENT_MAX - 1] + "…"
             attrs["content_truncated"] = True
-        cost = len(json.dumps(content, ensure_ascii=False).encode()) + len(b', "content": ')
+        cost = len(json_bytes(content)) + len(b', "content": ')
         if used + cost > _HOMEWORK_ATTRS_BUDGET:
             attrs["content_truncated"] = True
             continue
@@ -597,25 +648,45 @@ _ABSENCES_ATTR_MAX = 30
 _LATES_ATTR_MAX = 15
 
 
+_DATES_ATTR_MAX = 400
+
+
+def _fit_dates(dates: list[str]) -> list[str]:
+    """Pelna lista dat, ale nie wiecej niz _DATES_ATTR_MAX najnowszych (rosnaco)."""
+    return dates[-_DATES_ATTR_MAX:]
+
+
 def _attrs_absences(data: dict[str, Any]) -> dict[str, Any]:
     entries = data.get("attendance") or []  # rosnaco po dacie
     absences = [e for e in entries if e.get("is_absence")]
     lates = [e for e in entries if e.get("is_late")]
     excused = [e for e in entries if e.get("is_excused")]
     unjustified = [e for e in entries if e.get("is_unjustified")]
-    shown_absences = absences[-_ABSENCES_ATTR_MAX:]
-    shown_lates = lates[-_LATES_ATTR_MAX:]
-    return {
+    # Najnowsze pierwsze do wyboru w budzecie, w atrybutach rosnaco po dacie.
+    base = {
         "total_absences": len(absences),
         "unjustified_count": len(unjustified),
         "excused_count": len(excused),
         "lates_count": len(lates),
-        "absences": [_absence_view(e) for e in shown_absences],
+        "absences_truncated": False,
+        "lates_truncated": False,
+        "absence_dates": _fit_dates([e.get("date", "") for e in absences]),
+        "late_dates": _fit_dates([e.get("date", "") for e in lates]),
+    }
+    late_views = [_absence_view(e) for e in reversed(lates[-_LATES_ATTR_MAX:])]
+    shown_lates, _ = _fit_list(
+        late_views, {**base, "absences": []}, "lates", budget=_ATTRS_BUDGET // 3
+    )
+    absence_views = [_absence_view(e) for e in reversed(absences[-_ABSENCES_ATTR_MAX:])]
+    shown_absences, _ = _fit_list(
+        absence_views, {**base, "lates": shown_lates}, "absences"
+    )
+    return {
+        **base,
+        "absences": shown_absences[::-1],
         "absences_truncated": len(shown_absences) < len(absences),
-        "lates": [_absence_view(e) for e in shown_lates],
+        "lates": shown_lates[::-1],
         "lates_truncated": len(shown_lates) < len(lates),
-        "absence_dates": [e.get("date", "") for e in absences],
-        "late_dates": [e.get("date", "") for e in lates],
     }
 
 
@@ -654,22 +725,30 @@ def _val_announcements_count(data: dict[str, Any]) -> StateType:
     return len(data.get("announcements") or [])
 
 
+_ANNOUNCEMENT_DESC_MAX = 500
+_ANNOUNCEMENT_TITLE_MAX = 200
+_LATEST_DESC_MAX = 4_000
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def _attrs_announcements(data: dict[str, Any]) -> dict[str, Any]:
     items = data.get("announcements") or []
-    # Top 5 — full lista mogłaby przekroczyć limit atrybutów HA przy bardzo
-    # długich opisach.
-    return {
-        "announcements": [
-            {
-                "title": a.get("title", ""),
-                "author": a.get("author", ""),
-                "date": a.get("date", ""),
-                "description": a.get("description", ""),
-            }
-            for a in items[:5]
-        ],
-        "total_count": len(items),
-    }
+    # Top 5, opis do 500 znakow, calosc w budzecie (limit atrybutow HA).
+    views = [
+        {
+            "title": (a.get("title") or "")[:_ANNOUNCEMENT_TITLE_MAX],
+            "author": a.get("author", ""),
+            "date": a.get("date", ""),
+            "description": _clip(a.get("description") or "", _ANNOUNCEMENT_DESC_MAX),
+        }
+        for a in items[:5]
+    ]
+    base = {"total_count": len(items), "announcements_truncated": False}
+    shown, _ = _fit_list(views, base, "announcements")
+    return {"announcements": shown, **base, "announcements_truncated": len(shown) < len(items)}
 
 
 def _val_latest_announcement(data: dict[str, Any]) -> StateType:
@@ -684,10 +763,12 @@ def _attrs_latest_announcement(data: dict[str, Any]) -> dict[str, Any]:
     if not items:
         return {}
     a = items[0]
+    description = a.get("description") or ""
     return {
         "author": a.get("author", ""),
         "date": a.get("date", ""),
-        "description": a.get("description", ""),
+        "description": _clip(description, _LATEST_DESC_MAX),
+        "description_truncated": len(description) > _LATEST_DESC_MAX,
     }
 
 
@@ -736,6 +817,16 @@ def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
     if g.get("description_text"):
         detail["description_text"] = g["description_text"][:_DESCRIPTION_TEXT_LIMIT]
     return detail
+
+
+# `grade_list` to sklejone symbole ocen; przy setkach ocen tez trzeba go przyciac.
+_GRADE_LIST_MAX = 1_500
+
+
+def _grade_recency(detail: dict[str, Any]) -> int:
+    """Klucz priorytetu: im nowsza ocena, tym mniejsza wartosc (brak daty = ostatnia)."""
+    d = _parse_grade_date(detail.get("date") or "")
+    return -d.toordinal() if d else 0
 
 
 def _grade_details_view(grades: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1022,10 +1113,9 @@ class LibrusSubjectGradesSensor(LibrusBaseEntity, SensorEntity):
                 except ValueError:
                     continue
 
-        return {
+        base = {
             "subject": self._subject,
-            "grade_list": ", ".join(g["grade"] for g in grades),
-            "grade_details": _grade_details_view(grades),
+            "grade_list": _clip(", ".join(g["grade"] for g in grades), _GRADE_LIST_MAX),
             "average": average,
             "average_percent": _grade_average_percent(grades),
             "librus_average": _librus_average(self._data(), self._subject),
@@ -1035,7 +1125,13 @@ class LibrusSubjectGradesSensor(LibrusBaseEntity, SensorEntity):
                 else None
             ),
             "has_new_grades": any(is_recent(g.get("date", "")) for g in grades),
+            "grade_details_truncated": False,
         }
+        # Najnowsze oceny pierwsze do budzetu; w atrybucie kolejnosc zrodlowa.
+        shown, truncated = _fit_list(
+            _grade_details_view(grades), base, "grade_details", priority=_grade_recency
+        )
+        return {**base, "grade_details": shown, "grade_details_truncated": truncated}
 
 
 class LibrusSubjectAverageSensor(LibrusBaseEntity, SensorEntity):
@@ -1068,7 +1164,7 @@ class LibrusSubjectAverageSensor(LibrusBaseEntity, SensorEntity):
         grades = self._data().get("grades_by_subject", {}).get(self._subject, [])
         return {
             "subject": self._subject,
-            "grade_list": ", ".join(g["grade"] for g in grades),
+            "grade_list": _clip(", ".join(g["grade"] for g in grades), _GRADE_LIST_MAX),
             "grade_count": len(grades),
             "average_percent": _grade_average_percent(grades),
             "librus_average": _librus_average(self._data(), self._subject),
@@ -1175,11 +1271,13 @@ class LibrusPlanDaySensor(LibrusPlanSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {
+        base = {
             "date": self._view.get("date"),
             "days_ahead": self._view.get("days_ahead"),
-            "lessons": self._view.get("lessons", []),
+            "lessons_truncated": False,
         }
+        shown, truncated = _fit_list(self._view.get("lessons", []), base, "lessons")
+        return {**base, "lessons": shown, "lessons_truncated": truncated}
 
 
 class LibrusNextLessonSensor(LibrusPlanSensor):
