@@ -162,3 +162,11 @@ async def test_value_and_percent_come_from_grade_values_parser(hass, client):
     assert by_grade["68"]["percent"] == 68.0
     assert by_grade["0"]["value"] is None
     assert by_grade["0"]["percent"] is None
+
+
+async def test_library_grade_with_point_range_in_category_is_a_percent(hass, client):
+    grade = _grade("5", "", counts=True, weight=1)
+    grade.category = "kartkówka (0-10)"
+    (g,) = await _fetch(client, [grade])
+    assert g["value"] is None
+    assert g["percent"] == 50.0

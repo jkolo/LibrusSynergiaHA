@@ -35,6 +35,16 @@ from custom_components.librus_apix.sensor import _grade_average, _grade_average_
         ("85/100", (None, 85.0)),
         ("14/20", (None, 70.0)),
         ("1/0", (None, None)),
+        ("4,5", (4.5, None)),
+        ("4.25", (4.25, None)),
+        ("6+", (6.0, None)),
+        ("6,5", (6.0, None)),
+        ("1-", (1.0, None)),
+        ("4/5", (4.5, None)),
+        ("5/6", (5.5, None)),
+        ("1/2", (1.5, None)),
+        ("3/5", (None, 60.0)),
+        ("5/5", (None, 100.0)),
     ],
 )
 def test_parse_grade_value(grade, expected):
@@ -46,11 +56,24 @@ def test_point_grade_uses_computed_percent():
     assert parse_grade_value("14", point) == (None, 70.0)
 
 
-def test_point_grade_without_scale_small_value_is_unknown():
-    # "5" punktow bez znanej skali to nie ocena 5 w skali 1-6.
-    assert parse_grade_value("5", {"type": "points", "percent": None}) == (None, None)
-    # Ale "99" bez skali czytamy jak procent (fork #49).
-    assert parse_grade_value("99", {"type": "points", "percent": None}) == (None, 99.0)
+@pytest.mark.parametrize("grade", ["5", "99", "100"])
+def test_point_grade_without_percent_is_unknown(grade):
+    # Surowych punktow bez znanej skali nie czytamy ani jak ocene, ani jak procent.
+    assert parse_grade_value(grade, {"type": "points", "percent": None}) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("grade", "category", "expected"),
+    [
+        ("5", "kartkówka (0-10)", (None, 50.0)),
+        ("14", "kartkówka (0-20)", (None, 70.0)),
+        ("5,5", "sprawdzian (0-10)", (None, 55.0)),
+        ("np", "kartkówka (0-10)", (None, None)),
+        ("5", "kartkówka", (5.0, None)),
+    ],
+)
+def test_category_point_range_decides_percent(grade, category, expected):
+    assert parse_grade_value(grade, {"category": category}) == expected
 
 
 def _g(grade, **extra):
@@ -78,6 +101,23 @@ def test_percent_average_separate_from_scale():
     grades = [_g("5"), _g("68"), _g("90%"), _g("14", type="points", percent=70.0)]
     assert _grade_average(grades) == 5.0
     assert _grade_average_percent(grades) == 76.0
+
+
+def test_percent_average_pools_points_by_max():
+    grades = [
+        _g("100", type="points", percent=100.0, max_points=100),
+        _g("14", type="points", percent=70.0, max_points=20),
+    ]
+    # (100 + 14) / (100 + 20), nie srednia z 100 i 70.
+    assert _grade_average_percent(grades) == 95.0
+
+
+def test_percent_average_pool_uses_weights_and_plain_percents_count_as_out_of_100():
+    grades = [
+        _g("14", type="points", percent=70.0, max_points=20, weight=2),
+        _g("90%"),
+    ]
+    assert _grade_average_percent(grades) == round((28 + 90) / (40 + 100) * 100, 2)
 
 
 def test_percent_average_none_without_percent_grades():
@@ -128,16 +168,16 @@ def test_subject_grades_sensor_exposes_average_percent():
     sensor = LibrusSubjectGradesSensor(_coordinator(), "matematyka", MagicMock(entry_id="e"))
     attrs = sensor.extra_state_attributes
     assert attrs["average"] == 4.75
-    assert attrs["average_percent"] == 80.0
+    assert attrs["average_percent"] == 86.67
     assert {d["grade"]: d.get("percent") for d in attrs["grade_details"]}["14"] == 70.0
 
 
 def test_subject_average_sensor_state_is_scale_average_only():
     sensor = LibrusSubjectAverageSensor(_coordinator(), "matematyka", MagicMock(entry_id="e"))
     assert sensor.native_value == 4.75
-    assert sensor.extra_state_attributes["average_percent"] == 80.0
+    assert sensor.extra_state_attributes["average_percent"] == 86.67
 
 
 def test_overall_average_attrs_expose_percent():
     attrs = _attrs_overall_average(_data())
-    assert attrs["average_percent"] == 80.0
+    assert attrs["average_percent"] == 86.67

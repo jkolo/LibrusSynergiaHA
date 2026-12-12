@@ -36,14 +36,18 @@ PARALLEL_UPDATES = 0  # All entities read from coordinator, no per-entity I/O.
 # ---------------------------------------------------------------------------
 
 
-def _counted_values(grades: list[dict]) -> list[tuple[float | None, float | None, int]]:
-    """`(skala, procent, waga)` ocen, ktore wchodza do sredniej.
+def _counted_values(
+    grades: list[dict],
+) -> list[tuple[float | None, float | None, int, float | None, float | None]]:
+    """`(skala, procent, waga, punkty, max)` ocen, ktore wchodza do sredniej.
 
     Pomijane sa oceny poprawione (`corrected_by` — liczy sie poprawa) i te,
     ktorych Librus nie wlicza: `counts is False` albo `weight == 0`.
     Waga obowiazuje tylko tam, gdzie Librus ja podaje; brak (None) to 1.
+    `punkty`/`max` — surowe punkty oceny punktowej ze znanym zakresem
+    (do sredniej procentowej liczonej z sum punktow).
     """
-    values: list[tuple[float | None, float | None, int]] = []
+    values: list[tuple[float | None, float | None, int, float | None, float | None]] = []
     for g in grades:
         if g.get("corrected_by") or g.get("counts") is False:
             continue
@@ -55,7 +59,15 @@ def _counted_values(grades: list[dict]) -> list[tuple[float | None, float | None
         scale, percent = parse_grade_value(g.get("grade", ""), g)
         if scale is None and percent is None:
             continue
-        values.append((scale, percent, weight))
+        points = max_points = None
+        max_raw = g.get("max_points")
+        if percent is not None and isinstance(max_raw, (int, float)) and max_raw > 0:
+            try:
+                points = float(str(g.get("grade", "")).replace(",", "."))
+                max_points = float(max_raw)
+            except ValueError:
+                points = max_points = None
+        values.append((scale, percent, weight, points, max_points))
     return values
 
 
@@ -74,15 +86,26 @@ def _grade_average(grades: list[dict]) -> float | None:
     niewliczane i poprawione: patrz `_counted_values`.
     """
     return _weighted_mean(
-        [(scale, weight) for scale, _, weight in _counted_values(grades) if scale is not None]
+        [(scale, weight) for scale, _, weight, _, _ in _counted_values(grades) if scale is not None]
     )
 
 
 def _grade_average_percent(grades: list[dict]) -> float | None:
-    """Srednia (wazona) z wynikow procentowych i punktowych; None gdy ich brak."""
-    return _weighted_mean(
-        [(percent, weight) for _, percent, weight in _counted_values(grades) if percent is not None]
-    )
+    """Srednia z wynikow procentowych i punktowych; None gdy ich brak.
+
+    Oceny punktowe ze znanym zakresem sa zliczane punktami (suma punktow /
+    suma maksimow), zeby 100/100 i 14/20 dalo 95, a nie 85. Pozostale wyniki
+    procentowe liczone sa jak punkty z maksimum 100. Wagi mnoza obie sumy.
+    """
+    points_sum = max_sum = 0.0
+    for _, percent, weight, points, max_points in _counted_values(grades):
+        if percent is None:
+            continue
+        if points is None or max_points is None:
+            points, max_points = percent, 100.0
+        points_sum += points * weight
+        max_sum += max_points * weight
+    return round(points_sum * 100 / max_sum, 2) if max_sum else None
 
 
 # ---------------------------------------------------------------------------

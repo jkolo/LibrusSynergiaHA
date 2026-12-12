@@ -63,7 +63,7 @@ from .const import (
     SERVICE_RESTORE_MESSAGE_NOTIFICATION,
 )
 from .coordinator import LibrusDataUpdateCoordinator
-from .grade_values import parse_grade_value
+from .grade_values import POINT_RANGE_RE, parse_grade_value
 from .humanize import build_headers, pick_user_agent
 
 T = TypeVar("T")
@@ -397,7 +397,7 @@ def _librus_averages(avg_grades: Any) -> dict[str, dict[str, float | None]]:
     return result
 
 
-_POINT_MAX_RE = re.compile(r"\(\s*\d+\s*-\s*(\d+)\s*\)\s*$")
+_POINT_MAX_RE = POINT_RANGE_RE
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
 
@@ -1298,7 +1298,9 @@ class LibrusApiClient:
                         _desc_raw = getattr(grade, "desc", "") or ""
                         _parsed = _parse_descriptive_desc(_desc_raw)
                         counts, weight = _tooltip_counts_and_weight(_desc_raw)
-                        scale, percent = parse_grade_value(grade.grade)
+                        scale, percent = parse_grade_value(
+                            grade.grade, {"category": grade.category}
+                        )
                         all_grades.append({
                             "subject": subject,
                             "grade": grade.grade,
