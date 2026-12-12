@@ -403,11 +403,7 @@ class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
             ev = self._convert(raw)
             if ev is None:
                 continue
-            event_end = ev.end
-            if isinstance(event_end, _date) and not isinstance(event_end, datetime):
-                event_end_dt = datetime.combine(event_end, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-            else:
-                event_end_dt = event_end
+            event_end_dt = _as_datetime(ev.end)
             if event_end_dt <= now:
                 continue  # past event
             if next_event is None:
@@ -415,19 +411,7 @@ class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
                 continue
             # Keep the earliest future event (list may be sorted, but we
             # don't rely on that contract).
-            current_start = next_event.start
-            new_start = ev.start
-            current_dt = (
-                datetime.combine(current_start, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-                if isinstance(current_start, _date) and not isinstance(current_start, datetime)
-                else current_start
-            )
-            new_dt = (
-                datetime.combine(new_start, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-                if isinstance(new_start, _date) and not isinstance(new_start, datetime)
-                else new_start
-            )
-            if new_dt < current_dt:
+            if _as_datetime(ev.start) < _as_datetime(next_event.start):
                 next_event = ev
         return next_event
 

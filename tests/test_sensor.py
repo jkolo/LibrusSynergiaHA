@@ -127,16 +127,21 @@ def _make_msg(i: int, *, unread: bool = False, dismissed: bool = False, attachme
     return {
         "author": f"Nadawca {i}",
         "title": f"Temat {i}",
-        "date": f"2026-04-{i:02d}",
+        "date": _iso(0) if recent else f"2026-04-{i:02d}",
         "href": f"href_{i}",
         "unread": unread,
         "notification_dismissed": dismissed,
         "has_attachment": attachment,
-        "is_recent": recent,
     }
 
 
 class TestAttrsMessages:
+    def test_is_recent_follows_midnight(self, freezer):
+        data = {"messages": [_make_msg(1, recent=True)]}  # dzis
+        assert _attrs_messages(data)["has_new_messages"] is True
+        freezer.move_to("2026-10-02 00:00:10+02:00")  # dzis + 2 dni
+        assert _attrs_messages(data)["has_new_messages"] is False
+
     def test_empty_messages(self):
         attrs = _attrs_messages({"messages": []})
         assert attrs["messages"] == []
@@ -160,7 +165,7 @@ class TestAttrsMessages:
         m = attrs["messages"][0]
         assert m["sender"] == "Nadawca 1"
         assert m["title"] == "Temat 1"
-        assert m["date"] == "2026-04-01"
+        assert m["date"] == _iso(0)
         assert m["href"] == "href_1"
         assert m["unread"] is True
         assert m["has_attachment"] is True
@@ -230,13 +235,13 @@ class TestAttrsLatestMessage:
 
     def test_attrs_carry_full_message_context(self):
         data = {"messages": [
-            {"author": "Anna", "title": "Wycieczka", "date": "2026-04-15",
-             "unread": True, "has_attachment": True, "is_recent": True},
+            {"author": "Anna", "title": "Wycieczka", "date": _iso(-1),
+             "unread": True, "has_attachment": True},
         ]}
         attrs = _attrs_latest_message(data)
         assert attrs["sender"] == "Anna"
         assert attrs["title"] == "Wycieczka"
-        assert attrs["date"] == "2026-04-15"
+        assert attrs["date"] == _iso(-1)
         assert attrs["unread"] is True
         assert attrs["has_attachment"] is True
         assert attrs["is_recent"] is True

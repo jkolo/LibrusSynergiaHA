@@ -6,7 +6,7 @@ na hoscie w UTC dzien zmienialby sie o 1:00/2:00 zamiast o polnocy.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from homeassistant.util import dt as dt_util
 
@@ -35,3 +35,26 @@ def schedule_months_ahead(today_: date | None = None) -> int:
     start = today_ or today()
     end = start + timedelta(days=SCHEDULE_HORIZON_DAYS)
     return (end.year * 12 + end.month) - (start.year * 12 + start.month) + 1
+
+
+_RECENT_FORMATS = (
+    "%d.%m.%Y %H:%M:%S",
+    "%d.%m.%Y %H:%M",
+    "%d.%m.%Y",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+)
+
+
+def is_recent(date_str: str | None) -> bool:
+    """True, gdy `date_str` to dzis albo wczoraj (liczone przy odczycie, w strefie HA)."""
+    if not date_str:
+        return False
+    yesterday = today() - timedelta(days=1)
+    for fmt in _RECENT_FORMATS:
+        try:
+            return datetime.strptime(date_str.strip(), fmt).date() >= yesterday
+        except ValueError:
+            continue
+    return False

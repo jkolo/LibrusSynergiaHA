@@ -16,7 +16,7 @@ from .event_helpers import last_event
 from .test_coordinator import fake_client  # noqa: F401  (fixture)
 
 
-def _att(symbol="nb", href="przegladaj_nb/1", date="2026-10-05", period=2, subject="Matematyka"):
+def _att(symbol="nb", href="1234567", date="2026-10-05", period=2, subject="Matematyka"):
     return {
         "symbol": symbol, "type": "Nieobecność", "date": date, "subject": subject,
         "teacher": "Anna", "period": period, "topic": "", "semester": 1,
@@ -42,7 +42,7 @@ async def _refresh(hass, coordinator, fake_client, entries):
 
 
 def test_key_is_href_else_date_lesson_subject():
-    assert _absence_key(_att()) == "przegladaj_nb/1"
+    assert _absence_key(_att()) == "1234567"
     no_href = _att(href="")
     assert _absence_key(no_href) == _absence_key(_att(href="", symbol="u"))
     assert _absence_key(no_href) != _absence_key(_att(href="", period=3))
@@ -80,7 +80,7 @@ async def test_other_symbol_change_is_changed(hass, fake_client):
 
 async def test_release_zw_emits(hass, fake_client):
     coordinator = await _seeded(hass, fake_client, [])
-    await _refresh(hass, coordinator, fake_client, [_att("zw", href="przegladaj_nb/9")])
+    await _refresh(hass, coordinator, fake_client, [_att("zw", href="7654321")])
     item = last_event(coordinator, "new_absence")
     assert item["change"] == "new"
     assert item["symbol"] == "zw"
@@ -89,7 +89,7 @@ async def test_release_zw_emits(hass, fake_client):
 async def test_two_new_absences_in_one_cycle_give_two_events(hass, fake_client):
     coordinator = await _seeded(hass, fake_client, [])
     await _refresh(hass, coordinator, fake_client, [
-        _att(href="a/1", period=1), _att(href="a/2", period=2),
+        _att(href="1111111", period=1), _att(href="2222222", period=2),
     ])
     assert len(coordinator.consume_pending_events("new_absence")) == 2
 
@@ -109,7 +109,7 @@ async def test_symbols_survive_restart_so_justification_is_not_lost(hass, fake_c
     await hass.async_block_till_done()
 
     cached = await store.async_load()
-    assert cached.absence_symbols == {"przegladaj_nb/1": "nb"}
+    assert cached.absence_symbols == {"1234567": "nb"}
     second = LibrusDataUpdateCoordinator(hass, fake_client)
     second.restore_from_cache(cached)
     await _refresh(hass, second, fake_client, [_att("u")])

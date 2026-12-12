@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from custom_components.librus_apix.coordinator import _is_recent, _add_lru, _MAX_SEEN_ITEMS
+from custom_components.librus_apix.coordinator import _is_recent, _add_seen
 from custom_components.librus_apix.sensor import _grade_average
 
 
@@ -123,33 +123,13 @@ class TestIsRecent:
         assert _is_recent(today) is True
 
 
-class TestAddLru:
-    """_add_lru — bounded OrderedDict-as-LRU helper."""
+class TestAddSeen:
+    """_add_seen — zbior "widziane" bez limitu."""
 
-    def test_inserts_under_cap(self):
-        from collections import OrderedDict
-        d: OrderedDict[int, None] = OrderedDict()
-        _add_lru(d, 1)
-        _add_lru(d, 2)
-        assert list(d.keys()) == [1, 2]
+    def test_no_cap(self):
+        d: dict[int, None] = {}
+        for i in range(2000):
+            _add_seen(d, i)
+        assert len(d) == 2000
+        assert 0 in d
 
-    def test_re_add_moves_to_end(self):
-        from collections import OrderedDict
-        d: OrderedDict[int, None] = OrderedDict()
-        _add_lru(d, 1)
-        _add_lru(d, 2)
-        _add_lru(d, 1)  # touched, becomes most-recent
-        assert list(d.keys()) == [2, 1]
-
-    def test_evicts_oldest_over_cap(self):
-        from collections import OrderedDict
-        d: OrderedDict[int, None] = OrderedDict()
-        # Fill exactly to cap.
-        for i in range(_MAX_SEEN_ITEMS):
-            _add_lru(d, i)
-        assert len(d) == _MAX_SEEN_ITEMS
-        # One more — oldest (0) must be evicted.
-        _add_lru(d, _MAX_SEEN_ITEMS)
-        assert len(d) == _MAX_SEEN_ITEMS
-        assert 0 not in d
-        assert _MAX_SEEN_ITEMS in d

@@ -277,10 +277,10 @@ class TestNextSchoolStart:
             target = now + timedelta(seconds=d)
             assert target <= start + timedelta(minutes=15)
 
-    def test_friday_evening_target_not_after_monday_morning(self):
+    def test_saturday_evening_target_not_after_monday_morning(self):
         from custom_components.librus_apix.humanize import next_school_start
 
-        now = datetime(2026, 10, 10, 20, 0)  # sobota wieczor, 12 h -> niedziela
+        now = datetime(2026, 10, 10, 20, 0)  # sobota wieczor
         start = next_school_start(now, [])
         rng = random.Random(1)
         d = next_run_delay(

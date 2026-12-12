@@ -204,7 +204,7 @@ async def test_several_new_grades_are_all_queued_in_order(
     await hass.async_block_till_done()
 
     items = coordinator.consume_pending_events("new_grade")
-    assert [i["subject"] for i in items] == ["Mat", "Pol", "Fiz"]
+    assert [i["subject"] for i in items] == ["Fiz", "Mat", "Pol"]  # data, przedmiot
     assert coordinator.consume_pending_events("new_grade") == []
 
 
@@ -258,6 +258,10 @@ async def test_event_entity_fires_one_state_change_per_pending_item(
     assert [e.data["new_state"].attributes["subject"] for e in grade_changes] == [
         "Matematyka", "Matematyka", "Polski",
     ]
+    # Kazde zdarzenie ma inny stan (znacznik czasu), wiec wyzwalacze
+    # `to:`/`from:`/`not_from:` widza wszystkie, nie tylko pierwsze.
+    states = [e.data["new_state"].state for e in grade_changes]
+    assert len(set(states)) == 3
 
 
 async def test_same_day_same_value_different_category_gives_two_events(

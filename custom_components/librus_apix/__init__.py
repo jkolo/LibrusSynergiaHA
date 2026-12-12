@@ -69,7 +69,7 @@ from .grade_values import POINT_RANGE_RE, parse_grade_value
 from .humanize import build_headers, pick_user_agent
 from .schedule_parser import clean_details, parse_month, substitution_subject
 from .schedule_types import EXAM_TYPES, classify_event, is_day_off_type
-from .time_utils import today as _today
+from .time_utils import is_recent as _is_recent, today as _today
 from .timetable_parser import parse_week, week_param
 
 T = TypeVar("T")
@@ -1550,7 +1550,7 @@ class LibrusApiClient:
 
         Returns:
             Lista dictow z polami: title, subject, category, date (YYYY-MM-DD),
-            hour, day, href, days_until, is_exam, is_day_off.
+            hour, day, href, is_exam, is_day_off (bez days_until — liczone przy odczycie).
         """
         today = _today()
 
@@ -1716,7 +1716,7 @@ class LibrusApiClient:
         Returns:
             Lista dictow: subject (przedmiot), topic (temat zadania), category,
             teacher, task_date, due_date (ISO lub None), due_date_raw,
-            days_until, href —
+            href (bez days_until — liczone przy odczycie) —
             posortowana po due_date (None na koncu).
         """
         today = _today()
@@ -2309,7 +2309,7 @@ def _setup_services(hass: HomeAssistant) -> None:
                     "title": m["title"],
                     "date": m["date"],
                     "unread": m.get("unread", False),
-                    "is_recent": m.get("is_recent", False),
+                    "is_recent": _is_recent(m.get("date", "")),
                     "notification_dismissed": m.get("notification_dismissed", False),
                     "has_attachment": m.get("has_attachment", False),
                     "href": m.get("href", ""),

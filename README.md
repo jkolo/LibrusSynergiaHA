@@ -354,6 +354,8 @@ automation:
     action: []
 ```
 
+Każdy element ma inny stan encji (znacznik czasu, kolejne zdarzenia dzieli kilka ms), więc działają też wyzwalacze `to:`/`from:` i `not_from:`, a kolejność jest od najstarszego do najnowszego.
+
 Nowe zdarzenia:
 
 - `new_absence` ma dodatkowo `change` (`new` / `justified` / `changed`) i `previous` (poprzedni symbol, np. `nb`). Usprawiedliwienie nieobecności (`nb` → `u`) to to samo zdarzenie z `change: justified`; zwolnienie (`zw`) też je wywołuje.

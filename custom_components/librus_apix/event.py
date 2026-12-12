@@ -15,6 +15,7 @@ the latest event without a custom template.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +28,9 @@ from .coordinator import LibrusDataUpdateCoordinator
 from .entity import LibrusBaseEntity
 
 PARALLEL_UPDATES = 0
+
+# Odstep miedzy zdarzeniami jednego cyklu (stan = znacznik czasu w ms).
+_EVENT_GAP = 0.005
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -117,15 +121,29 @@ class LibrusEvent(LibrusBaseEntity, EventEntity):
     def _handle_coordinator_update(self) -> None:
         """Emit every pending event of this entity's key (oldest first).
 
-        Kazdy element dostaje wlasny zapis stanu, zeby N zdarzen w cyklu dalo
-        N zmian stanu (`state_changed`), a nie jedna scalona.
+        Kazdy element dostaje wlasny zapis stanu (N zdarzen = N `state_changed`),
+        a stan encji zdarzenia to znacznik czasu z dokladnoscia do ms — kolejne
+        elementy dzieli `_EVENT_GAP` sekundy, zeby kazdy mial inny stan i
+        wyzwalacze `to:`/`from:` widzialy wszystkie.
         """
         pending = self.coordinator.consume_pending_events(self.entity_description.key)
-        for payload in pending:
-            self._trigger_event("new", payload)
-            self.async_write_ha_state()
         if not pending:
             super()._handle_coordinator_update()
+            return
+        if len(pending) == 1:
+            self._trigger_event("new", pending[0])
+            self.async_write_ha_state()
+            return
+        self.hass.async_create_task(self._async_emit(pending), eager_start=True)
+
+    async def _async_emit(self, pending: list[dict[str, Any]]) -> None:
+        for index, payload in enumerate(pending):
+            if index:
+                await asyncio.sleep(_EVENT_GAP)
+            if self.hass is None:  # encja usunieta w trakcie
+                return
+            self._trigger_event("new", payload)
+            self.async_write_ha_state()
 
 
 async def async_setup_entry(

@@ -25,7 +25,7 @@ from homeassistant.util import slugify
 from .coordinator import _BEHAVIOR_GRADE_FIELDS, LibrusDataUpdateCoordinator
 from .entity import LibrusBaseEntity
 from .grade_values import parse_grade_value
-from .time_utils import days_until, today as _today
+from .time_utils import days_until, is_recent, today as _today
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ def _val_grades_count(data: dict[str, Any]) -> StateType:
 def _attrs_grades(data: dict[str, Any]) -> dict[str, Any]:
     grades_by_subject = data.get("grades_by_subject", {})
     has_new = any(
-        g["is_recent"]
+        is_recent(g.get("date", ""))
         for subject_grades in grades_by_subject.values()
         for g in subject_grades
     )
@@ -199,7 +199,7 @@ def _attrs_messages(data: dict[str, Any]) -> dict[str, Any]:
                 "title": m["title"],
                 "date": m["date"],
                 "unread": m.get("unread", False),
-                "is_recent": m.get("is_recent", False),
+                "is_recent": is_recent(m.get("date", "")),
                 "notification_dismissed": m.get("notification_dismissed", False),
                 "has_attachment": m.get("has_attachment", False),
                 "href": m.get("href", ""),
@@ -211,7 +211,7 @@ def _attrs_messages(data: dict[str, Any]) -> dict[str, Any]:
             1 for m in all_msgs
             if m.get("unread", False) and not m.get("notification_dismissed", False)
         ),
-        "has_new_messages": any(m.get("is_recent", False) for m in all_msgs),
+        "has_new_messages": any(is_recent(m.get("date", "")) for m in all_msgs),
     }
 
 
@@ -221,7 +221,7 @@ def _attrs_messages(data: dict[str, Any]) -> dict[str, Any]:
 _SCHEDULE_ATTR_FIELDS = (
     "date", "weekday", "title", "subject", "category", "description",
     "teacher", "hour", "lesson_number", "event_type", "is_exam",
-    "is_day_off", "days_until",
+    "is_day_off",
 )
 # Budzet na liste `events` (bajty JSON). Reszta atrybutow to kilkaset
 # bajtow; calosc musi zmiescic sie w 16 KB limicie recordera. Pelny
@@ -414,7 +414,6 @@ def _attrs_behavior_points(data: dict[str, Any]) -> dict[str, Any]:
 # Pola zadania domowego wystawiane w atrybutach (bez href/due_date_raw).
 _HOMEWORK_ATTR_FIELDS = (
     "subject", "topic", "category", "teacher", "task_date", "due_date",
-    "days_until",
 )
 
 
@@ -496,7 +495,7 @@ def _attrs_latest_message(data: dict[str, Any]) -> dict[str, Any]:
         "date": msg.get("date", ""),
         "unread": bool(msg.get("unread", False)),
         "has_attachment": bool(msg.get("has_attachment", False)),
-        "is_recent": bool(msg.get("is_recent", False)),
+        "is_recent": is_recent(msg.get("date", "")),
         "notification_dismissed": bool(msg.get("notification_dismissed", False)),
         "href": msg.get("href", ""),
     }
@@ -698,7 +697,7 @@ def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
         "teacher": g.get("teacher", ""),
         "title": (g.get("title") or "")[:_COMMENT_LIMIT],
         "comment": (g.get("comment") or "")[:_COMMENT_LIMIT],
-        "is_recent": bool(g.get("is_recent", False)),
+        "is_recent": is_recent(g.get("date", "")),
         "correction_of": g.get("correction_of"),
         "corrected_by": g.get("corrected_by"),
     }
@@ -1008,7 +1007,7 @@ class LibrusSubjectGradesSensor(LibrusBaseEntity, SensorEntity):
                 if latest
                 else None
             ),
-            "has_new_grades": any(g["is_recent"] for g in grades),
+            "has_new_grades": any(is_recent(g.get("date", "")) for g in grades),
         }
 
 
