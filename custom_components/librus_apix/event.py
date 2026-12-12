@@ -108,11 +108,17 @@ class LibrusEvent(LibrusBaseEntity, EventEntity):
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        """Pop and emit pending event for this entity's key, if any."""
-        pending = self.coordinator.consume_pending_event(self.entity_description.key)
-        if pending is not None:
-            self._trigger_event("new", pending)
-        super()._handle_coordinator_update()
+        """Emit every pending event of this entity's key (oldest first).
+
+        Kazdy element dostaje wlasny zapis stanu, zeby N zdarzen w cyklu dalo
+        N zmian stanu (`state_changed`), a nie jedna scalona.
+        """
+        pending = self.coordinator.consume_pending_events(self.entity_description.key)
+        for payload in pending:
+            self._trigger_event("new", payload)
+            self.async_write_ha_state()
+        if not pending:
+            super()._handle_coordinator_update()
 
 
 async def async_setup_entry(

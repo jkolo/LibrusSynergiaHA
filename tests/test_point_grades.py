@@ -6,6 +6,8 @@ HTML wierszy oparty na fragmencie z issue #22 forka procaktomasz/LibrusSynergiaH
 
 from __future__ import annotations
 
+from .event_helpers import last_event
+
 from collections import defaultdict
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -338,7 +340,7 @@ def test_new_grade_payload_has_percent_type_and_max_points(hass):
     coordinator = LibrusDataUpdateCoordinator(hass, MagicMock())
     grade = _pt("fizyka", "14", "2026-10-20", percent=70.0, max_points=20) | {"teacher": "t", "category": "k"}
     coordinator._emit_grades([grade])
-    payload = coordinator._pending_events[EVENT_KEY_NEW_GRADE]
+    payload = coordinator._pending_events[EVENT_KEY_NEW_GRADE][-1]
     assert payload["percent"] == 70.0
     assert payload["type"] == "points"
     assert payload["max_points"] == 20

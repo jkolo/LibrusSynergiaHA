@@ -89,9 +89,13 @@ ISSUE_PARSER_FALLBACK = "librus_parser_fallback"
 _PARSER_FALLBACK_THRESHOLD = 3
 ISSUE_AUTH_FAILED = "auth_failed"
 
+# Limit kolejki zdarzen jednego klucza na cykl (np. pierwszy cykl po dlugiej
+# przerwie); starsze ponad limit sa odrzucane z ostrzezeniem.
+_MAX_PENDING_EVENTS = 10
+
 # Event entity keys (v3.0). Replace the legacy `hass.bus.fire` mechanism —
 # the coordinator now buffers payloads and event entities consume them via
-# `consume_pending_event(key)` in their listener.
+# `consume_pending_events(key)` in their listener.
 EVENT_KEY_NEW_MESSAGE = "new_message"
 EVENT_KEY_NEW_GRADE = "new_grade"
 EVENT_KEY_NEW_EXAM = "new_exam"
@@ -320,10 +324,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # (Librus likely changed HTML/CSS, breaking the parser).
         self._consecutive_total_failures: int = 0
         self._consecutive_parser_fallbacks: int = 0
-        # Pending events buffer — coordinator stuffs latest unconsumed payload
-        # per event key here; event entities pop it in their listener and
-        # call `_trigger_event`. Replaces v2.x `hass.bus.fire` mechanism.
-        self._pending_events: dict[str, dict[str, Any]] = {}
+        # Pending events buffer — coordinator stuffs unconsumed payloads per
+        # event key here (list, oldest first); event entities pop them in
+        # their listener and call `_trigger_event` for each.
+        self._pending_events: dict[str, list[dict[str, Any]]] = {}
         self._rng = rng or random.Random()
         # Custom scheduler state — see _schedule_next_refresh / async_shutdown.
         self._unsub_next: CALLBACK_TYPE | None = None
@@ -984,15 +988,25 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.data_store.async_save(result, saved_at, seeded=self._seeded)
             )
 
-    def consume_pending_event(self, key: str) -> dict[str, Any] | None:
-        """Pop and return the latest payload for `key` (or None).
+    def _queue_event(self, key: str, payload: dict[str, Any]) -> None:
+        """Dolacz payload do kolejki zdarzenia `key` (limit `_MAX_PENDING_EVENTS`)."""
+        queue = self._pending_events.setdefault(key, [])
+        queue.append(payload)
+        if len(queue) > _MAX_PENDING_EVENTS:
+            dropped = len(queue) - _MAX_PENDING_EVENTS
+            del queue[:dropped]
+            _LOGGER.warning(
+                "Event queue %s over %d items — dropped %d oldest",
+                key, _MAX_PENDING_EVENTS, dropped,
+            )
 
-        Called by `LibrusEvent` entities in their listener — replaces the
-        v2.x `hass.bus.fire` mechanism. Single-slot per key: if multiple
-        events arrived in one refresh, only the most recent is delivered
-        (event entity already shows full state.last_event with timestamp).
+    def consume_pending_events(self, key: str) -> list[dict[str, Any]]:
+        """Odbierz i wyczysc kolejke zdarzen `key` (od najstarszego).
+
+        Wolane przez encje `LibrusEvent` w listenerze — kazdy element to jedno
+        zdarzenie, wiec kilka nowych elementow w cyklu daje tyle samo zdarzen.
         """
-        return self._pending_events.pop(key, None)
+        return self._pending_events.pop(key, [])
 
     def _enqueue_events(self, data: dict[str, Any], fetched_ok: set[str]) -> None:
         """Buffer payloads for newly observed items so event entities emit them.
@@ -1027,7 +1041,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "has_attachment": msg.get("has_attachment", False),
                     "initial": False,
                 }
-                self._pending_events[EVENT_KEY_NEW_MESSAGE] = payload
+                self._queue_event(EVENT_KEY_NEW_MESSAGE, payload)
                 self.hass.bus.async_fire(EVENT_NOWA_WIADOMOSC, payload)
                 if (
                     self.config_entry is not None
@@ -1052,7 +1066,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if grade_id not in self._seen_grade_ids:
                 _add_lru(self._seen_grade_ids, grade_id)
                 _LOGGER.debug("New grade: %s %s", grade["subject"], grade["grade"])
-                self._pending_events[EVENT_KEY_NEW_GRADE] = {
+                self._queue_event(EVENT_KEY_NEW_GRADE, {
                     "subject": grade["subject"],
                     "grade": grade["grade"],
                     "value": grade.get("value"),
@@ -1064,7 +1078,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "category": grade["category"],
                     "description": grade.get("description", ""),
                     "teacher": grade["teacher"],
-                }
+                })
 
     def _emit_upcoming_exams(self, upcoming_exams: list[dict] | None) -> None:
         for exam in upcoming_exams or []:
@@ -1075,14 +1089,14 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "New exam announcement: %s %s (%s)",
                     exam.get("subject"), exam.get("title"), exam.get("date"),
                 )
-                self._pending_events[EVENT_KEY_NEW_EXAM] = {
+                self._queue_event(EVENT_KEY_NEW_EXAM, {
                     "title": exam.get("title", ""),
                     "subject": exam.get("subject", ""),
                     "category": exam.get("category", ""),
                     "date": exam.get("date", ""),
                     "time": exam.get("hour", ""),
                     "days_until": days_until(exam.get("date")),
-                }
+                })
 
     def _emit_announcements(self, announcements: list[dict] | None) -> None:
         for ann in announcements or []:
@@ -1090,12 +1104,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if ann_key not in self._seen_announcement_keys:
                 _add_lru(self._seen_announcement_keys, ann_key)
                 _LOGGER.debug("New announcement: %s", ann.get("title"))
-                self._pending_events[EVENT_KEY_NEW_ANNOUNCEMENT] = {
+                self._queue_event(EVENT_KEY_NEW_ANNOUNCEMENT, {
                     "title": ann.get("title", ""),
                     "author": ann.get("author", ""),
                     "date": ann.get("date", ""),
                     "description": ann.get("description", ""),
-                }
+                })
 
     def _emit_attendance(self, attendance: list[dict] | None) -> None:
         for att in attendance or []:
@@ -1108,7 +1122,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "New absence: %s %s (%s)",
                     att.get("date"), att.get("subject"), att.get("symbol"),
                 )
-                self._pending_events[EVENT_KEY_NEW_ABSENCE] = {
+                self._queue_event(EVENT_KEY_NEW_ABSENCE, {
                     "date": att.get("date", ""),
                     "subject": att.get("subject", ""),
                     "type": att.get("type", ""),
@@ -1117,7 +1131,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "teacher": att.get("teacher", ""),
                     "is_unjustified": bool(att.get("is_unjustified", False)),
                     "is_late": bool(att.get("is_late", False)),
-                }
+                })
 
     def _emit_homework(self, homework: list[dict] | None) -> None:
         for hw in homework or []:
@@ -1128,7 +1142,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "New homework: %s %s (due %s)",
                     hw.get("subject"), hw.get("category"), hw.get("due_date"),
                 )
-                self._pending_events[EVENT_KEY_NEW_HOMEWORK] = {
+                self._queue_event(EVENT_KEY_NEW_HOMEWORK, {
                     "subject": hw.get("subject", ""),
                     "category": hw.get("category", ""),
                     "teacher": hw.get("teacher", ""),
@@ -1136,7 +1150,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "task_date": hw.get("task_date", ""),
                     "due_date": hw.get("due_date"),
                     "days_until": days_until(hw.get("due_date")),
-                }
+                })
 
     def _emit_schedule(self, schedule: list[dict] | None) -> None:
         today_iso = _today().isoformat()
@@ -1150,7 +1164,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "New schedule entry: %s %s (%s)",
                     ev.get("date"), ev.get("title"), ev.get("event_type"),
                 )
-                self._pending_events[EVENT_KEY_NEW_SCHEDULE_EVENT] = {
+                self._queue_event(EVENT_KEY_NEW_SCHEDULE_EVENT, {
                     "title": ev.get("title", ""),
                     "subject": ev.get("subject", ""),
                     "category": ev.get("category", ""),
@@ -1162,7 +1176,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "event_type": ev.get("event_type", "other"),
                     "is_exam": bool(ev.get("is_exam", False)),
                     "days_until": days_until(ev.get("date")),
-                }
+                })
 
     def _emit_notes(self, notes: list[dict] | None) -> None:
         # Lista jest od najnowszej; od najstarszej, zeby w buforze zostala
@@ -1172,10 +1186,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if note_id not in self._seen_note_ids:
                 _add_lru(self._seen_note_ids, note_id)
                 _LOGGER.debug("New note: %s %s", note.get("date"), note.get("kind"))
-                self._pending_events[EVENT_KEY_NEW_NOTE] = {
+                self._queue_event(EVENT_KEY_NEW_NOTE, {
                     k: note.get(k)
                     for k in ("id", "date", "text", "kind", "category", "teacher")
-                }
+                })
 
     def _emit_behavior(self, behavior: dict | None) -> None:
         behavior = behavior or {}
@@ -1184,16 +1198,16 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             key = _behavior_entry_key(entry)
             if key not in self._seen_behavior_keys:
                 _add_lru(self._seen_behavior_keys, key)
-                self._pending_events[EVENT_KEY_NEW_BEHAVIOR_ENTRY] = {
+                self._queue_event(EVENT_KEY_NEW_BEHAVIOR_ENTRY, {
                     "type": "entry", **entry,
-                }
+                })
         for field in _BEHAVIOR_GRADE_FIELDS:
             grade = behavior.get(field)
             if grade and (key := _behavior_grade_key(field, grade)) not in self._seen_behavior_keys:
                 _add_lru(self._seen_behavior_keys, key)
-                self._pending_events[EVENT_KEY_NEW_BEHAVIOR_ENTRY] = {
+                self._queue_event(EVENT_KEY_NEW_BEHAVIOR_ENTRY, {
                     "type": "grade", "field": field, "grade": grade,
-                }
+                })
 
     def _annotate_messages(self, messages: list[dict] | None) -> list[dict]:
         """Mark fresh messages and return the list (in-place tagged copy)."""

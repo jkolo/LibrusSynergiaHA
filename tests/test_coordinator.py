@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .event_helpers import last_event
+
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
@@ -68,11 +70,11 @@ async def test_first_refresh_seeds_seen_sets(hass: HomeAssistant, fake_client):
     await hass.async_block_till_done()
 
     # Pierwszy run = seed only, kolejka pending events pusta.
-    assert coordinator.consume_pending_event("new_grade") is None
-    assert coordinator.consume_pending_event("new_message") is None
-    assert coordinator.consume_pending_event("new_exam") is None
-    assert coordinator.consume_pending_event("new_announcement") is None
-    assert coordinator.consume_pending_event("new_absence") is None
+    assert last_event(coordinator, "new_grade") is None
+    assert last_event(coordinator, "new_message") is None
+    assert last_event(coordinator, "new_exam") is None
+    assert last_event(coordinator, "new_announcement") is None
+    assert last_event(coordinator, "new_absence") is None
     # Ale dane sa: 2 oceny, 2 przedmioty.
     assert len(coordinator.data["grades"]) == 2
     assert "Matematyka" in coordinator.data["grades_by_subject"]
@@ -132,12 +134,12 @@ async def test_second_refresh_enqueues_pending_event_for_new_grade(
     await hass.async_block_till_done()
 
     assert bus_fired == []  # legacy bus event removed
-    payload = coordinator.consume_pending_event("new_grade")
+    payload = last_event(coordinator, "new_grade")
     assert payload is not None
     assert payload["subject"] == "Historia"
     assert payload["grade"] == "6"
     # Drugi consume zwraca None — kolejka jednorazowego użytku.
-    assert coordinator.consume_pending_event("new_grade") is None
+    assert last_event(coordinator, "new_grade") is None
 
 
 async def test_grades_none_uses_cache(hass: HomeAssistant, fake_client):
@@ -544,8 +546,8 @@ async def test_homework_in_data_and_first_run_seeds_only(
     await hass.async_block_till_done()
 
     assert coordinator.data["homework"] == [_homework()]
-    assert coordinator.consume_pending_event("new_homework") is None
-    assert coordinator.consume_pending_event("new_schedule_event") is None
+    assert last_event(coordinator, "new_homework") is None
+    assert last_event(coordinator, "new_schedule_event") is None
 
 
 async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client, set_now):
@@ -561,7 +563,7 @@ async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client, set
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    payload = coordinator.consume_pending_event("new_homework")
+    payload = last_event(coordinator, "new_homework")
     assert payload == {
         "subject": "Polski",
         "category": "Zadanie domowe",
@@ -585,7 +587,7 @@ async def test_new_schedule_event_enqueues_event(hass: HomeAssistant, fake_clien
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    payload = coordinator.consume_pending_event("new_schedule_event")
+    payload = last_event(coordinator, "new_schedule_event")
     assert payload is not None
     assert payload["title"] == "Wycieczka"
     assert payload["description"] == "Kraków"
@@ -607,7 +609,7 @@ async def test_past_schedule_entry_does_not_emit_event(hass: HomeAssistant, fake
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.consume_pending_event("new_schedule_event") is None
+    assert last_event(coordinator, "new_schedule_event") is None
 
 
 async def test_homework_none_keeps_cached(hass: HomeAssistant, fake_client):
@@ -638,7 +640,7 @@ async def test_upgrade_cache_without_homework_does_not_fire(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.consume_pending_event("new_homework") is None
+    assert last_event(coordinator, "new_homework") is None
     assert coordinator.data["homework"] == [_homework()]
 
     # Kolejne nowe zadanie już normalnie emituje event.
@@ -647,7 +649,7 @@ async def test_upgrade_cache_without_homework_does_not_fire(
     )
     await coordinator.async_refresh()
     await hass.async_block_till_done()
-    assert coordinator.consume_pending_event("new_homework")["subject"] == "Polski"
+    assert last_event(coordinator, "new_homework")["subject"] == "Polski"
 
 
 # ---------------------------------------------------------------------------
@@ -669,7 +671,7 @@ async def test_notes_in_data_and_first_run_seeds_only(hass: HomeAssistant, fake_
     await hass.async_block_till_done()
 
     assert coordinator.data["notes"] == [_note()]
-    assert coordinator.consume_pending_event("new_note") is None
+    assert last_event(coordinator, "new_note") is None
 
 
 async def test_new_note_enqueues_event(hass: HomeAssistant, fake_client):
@@ -682,7 +684,7 @@ async def test_new_note_enqueues_event(hass: HomeAssistant, fake_client):
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.consume_pending_event("new_note") == _note(2, "positive")
+    assert last_event(coordinator, "new_note") == _note(2, "positive")
 
 
 async def test_notes_none_keeps_cached(hass: HomeAssistant, fake_client):
@@ -711,7 +713,7 @@ async def test_upgrade_cache_without_notes_does_not_fire(hass: HomeAssistant, fa
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.consume_pending_event("new_note") is None
+    assert last_event(coordinator, "new_note") is None
 
 
 async def test_coordinator_marks_timetable_in_both_result_branches(hass, fake_client):

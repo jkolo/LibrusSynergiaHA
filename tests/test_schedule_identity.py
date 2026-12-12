@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .event_helpers import last_event
+
 from unittest.mock import AsyncMock, MagicMock
 
 from custom_components.librus_apix.const import SEEN_SCHEMA
@@ -60,13 +62,13 @@ async def test_retitled_entry_is_not_a_new_schedule_event(hass, fake_client):
         return_value=[_ev(title="Sprawdzian z funkcji")]
     )
     await coordinator.async_refresh()
-    assert coordinator.consume_pending_event("new_schedule_event") is None
+    assert last_event(coordinator, "new_schedule_event") is None
 
     fake_client.async_get_schedule_events = AsyncMock(
         return_value=[_ev(title="Sprawdzian z funkcji"), _ev(href="szczegoly/9", title="Nowy")]
     )
     await coordinator.async_refresh()
-    assert coordinator.consume_pending_event("new_schedule_event")["title"] == "Nowy"
+    assert last_event(coordinator, "new_schedule_event")["title"] == "Nowy"
 
 
 async def test_event_payload_description_is_capped_at_500(hass, fake_client):
@@ -78,7 +80,7 @@ async def test_event_payload_description_is_capped_at_500(hass, fake_client):
         return_value=[_ev(), _ev(href="szczegoly/9", description="x" * 2000)]
     )
     await coordinator.async_refresh()
-    payload = coordinator.consume_pending_event("new_schedule_event")
+    payload = last_event(coordinator, "new_schedule_event")
     assert len(payload["description"]) == 500
     assert payload["description"].endswith("…")
 
@@ -94,8 +96,8 @@ async def test_fallback_cycle_emits_no_schedule_events(hass, fake_client):
         return_value=[_ev(), _ev(href="szczegoly/9", title="Nowy")]
     )
     await coordinator.async_refresh()
-    assert coordinator.consume_pending_event("new_schedule_event") is None
-    assert coordinator.consume_pending_event("new_exam") is None
+    assert last_event(coordinator, "new_schedule_event") is None
+    assert last_event(coordinator, "new_exam") is None
     assert [e["title"] for e in coordinator.data["schedule"]] == ["Sprawdzian", "Nowy"]
 
 
@@ -108,15 +110,15 @@ async def test_moved_exam_alerts_again_but_retitled_one_does_not(hass, fake_clie
         return_value=[_ev(title="Sprawdzian z funkcji")]
     )
     await coordinator.async_refresh()
-    assert coordinator.consume_pending_event("new_exam") is None
-    assert coordinator.consume_pending_event("new_schedule_event") is None
+    assert last_event(coordinator, "new_exam") is None
+    assert last_event(coordinator, "new_schedule_event") is None
 
     fake_client.async_get_schedule_events = AsyncMock(
         return_value=[_ev(title="Sprawdzian z funkcji", date="2099-01-12")]
     )
     await coordinator.async_refresh()
-    assert coordinator.consume_pending_event("new_exam")["date"] == "2099-01-12"
-    assert coordinator.consume_pending_event("new_schedule_event")["date"] == "2099-01-12"
+    assert last_event(coordinator, "new_exam")["date"] == "2099-01-12"
+    assert last_event(coordinator, "new_schedule_event")["date"] == "2099-01-12"
 
 
 async def test_exam_without_href_keeps_the_content_key(hass, fake_client):
@@ -127,4 +129,4 @@ async def test_exam_without_href_keeps_the_content_key(hass, fake_client):
         return_value=[_ev(href=""), _ev(href="", title="Inny")]
     )
     await coordinator.async_refresh()
-    assert coordinator.consume_pending_event("new_exam")["title"] == "Inny"
+    assert last_event(coordinator, "new_exam")["title"] == "Inny"
