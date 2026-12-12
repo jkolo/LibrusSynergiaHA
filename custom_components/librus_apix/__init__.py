@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html as html_lib
 import logging
 import random
 import re
@@ -369,6 +370,124 @@ def _tooltip_counts_and_weight(desc: str) -> tuple[bool | None, int | None]:
     weight_match = _WEIGHT_RE.search(desc)
     weight = int(weight_match.group(1)) if weight_match else None
     return counts, weight
+
+
+_POINT_MAX_RE = re.compile(r"\(\s*\d+\s*-\s*(\d+)\s*\)\s*$")
+_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
+def _norm_subject(subject: str) -> str:
+    return " ".join(str(subject or "").split()).lower()
+
+
+def _parse_point_grades(html: str) -> list[dict[str, Any]]:
+    """Oceny z sekcji "Oceny punktowe" strony ocen.
+
+    `librus_apix.grades.get_grades` pomija te wiersze (maja mniej kolumn niz
+    tabela zwyklych ocen). Wiersz przedmiotu rozpoznajemy po obrazku z id
+    `przedmioty_OP_<id>`; komorki (bez ikony): przedmiot, oceny I okresu,
+    wynik I, oceny II okresu, wynik II, wynik roczny. Opis oceny jest w
+    atrybucie `title` odnosnika, np. "Kategoria: Aktywnosc (0-100)<br>Data:
+    2026-09-21 (pon.)<br>...". Kategoria ma w nawiasie zakres punktow — z
+    niego liczymy `max_points` i `percent`.
+    """
+    from bs4 import BeautifulSoup
+
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "lxml")
+    result: list[dict[str, Any]] = []
+    for img in soup.select('img[id^="przedmioty_OP_"]'):
+        row = img.find_parent("tr")
+        if row is None or row.get("id"):
+            continue  # wiersz szczegolow (ukryty) ma id
+        cells = [
+            td for td in row.find_all("td", recursive=False)
+            if "screen-only" not in (td.get("class") or [])
+        ]
+        if len(cells) < 2:
+            continue
+        subject = _norm_subject(cells[0].get_text(" ", strip=True))
+        for semester, index in ((1, 1), (2, 3)):
+            if index >= len(cells):
+                continue
+            for link in cells[index].select("span.grade-box > a"):
+                attrs: dict[str, str] = {}
+                for part in _BR_RE.split(html_lib.unescape(link.get("title", ""))):
+                    if ": " in part:
+                        key, value = part.split(": ", 1)
+                        attrs[key.strip()] = value.strip()
+                category = attrs.get("Kategoria", "")
+                max_points = None
+                if match := _POINT_MAX_RE.search(category):
+                    max_points = int(match.group(1))
+                    category = category[: match.start()].strip()
+                value = link.get_text(strip=True)
+                percent = None
+                if max_points:
+                    try:
+                        percent = round(float(value.replace(",", ".")) * 100 / max_points, 1)
+                    except ValueError:
+                        pass
+                counts = {"TAK": True, "NIE": False}.get(
+                    attrs.get("Licz do wyniku", "").strip().upper()
+                )
+                result.append({
+                    "subject": subject,
+                    "grade": value,
+                    "value": None,
+                    "percent": percent,
+                    "max_points": max_points,
+                    # Tri-state jak przy zwyklych ocenach: brak informacji = None.
+                    "counts": counts,
+                    "weight": None,
+                    "date": attrs.get("Data", "")[:10],
+                    "category": category,
+                    "description": "",
+                    "description_text": "",
+                    "title": "",
+                    "comment": attrs.get("Komentarz", ""),
+                    "teacher": attrs.get("Nauczyciel", ""),
+                    "semester": semester,
+                    "type": "points",
+                })
+    return result
+
+
+def _grade_identity(grade: dict[str, Any]) -> tuple[str, str, str]:
+    """(przedmiot, data ISO, ocena) — ta sama ocena z dwoch zrodel."""
+    return (
+        _norm_subject(grade.get("subject", "")),
+        str(grade.get("date") or "")[:10],
+        str(grade.get("grade") or "").strip(),
+    )
+
+
+def _merge_point_grades(
+    library_grades: list[dict[str, Any]],
+    point_grades: list[dict[str, Any]],
+    semester: int,
+) -> list[dict[str, Any]]:
+    """Dolacz oceny punktowe z bieżącego semestru do ocen z biblioteki.
+
+    Biblioteka bywa zwraca te same oceny z kategoria "kartkowka (0-100)"
+    (porty forka #49) — wtedy wygrywa wersja punktowa (skala, procent), a
+    wpis z biblioteki jest zastepowany, po jednym na kazda ocene punktowa.
+    Prawdziwe powtorzenia ocen z biblioteki zostaja.
+    """
+    merged = list(library_grades)
+    positions: dict[tuple[str, str, str], list[int]] = {}
+    for index, grade in enumerate(merged):
+        positions.setdefault(_grade_identity(grade), []).append(index)
+    for point in point_grades:
+        if point.get("semester") != semester:
+            continue
+        indexes = positions.get(_grade_identity(point))
+        if indexes:
+            merged[indexes.pop(0)] = point
+        else:
+            merged.append(point)
+    return merged
 
 
 def _behavior_points(text: str) -> int | float | None:
@@ -1112,6 +1231,12 @@ class LibrusApiClient:
                 client.post = orig_post
             self._grades_module_missing = False
             self._behavior = (_parse_behavior(pages[-1]) if pages else None) or {}
+            # Oceny punktowe sa na tej samej stronie — bez drugiego zapytania.
+            try:
+                point_grades = _parse_point_grades(pages[-1]) if pages else []
+            except Exception:  # noqa: BLE001 — opcjonalne dane nie psuja ocen
+                _LOGGER.debug("Nie udało się odczytać ocen punktowych", exc_info=True)
+                point_grades = []
 
             all_grades: list[dict[str, Any]] = []
 
@@ -1188,7 +1313,7 @@ class LibrusApiClient:
                             "type": "descriptive",
                         })
 
-            return all_grades
+            return _merge_point_grades(all_grades, point_grades, current_sem)
 
         return await self._with_retry("grades", _work)
 

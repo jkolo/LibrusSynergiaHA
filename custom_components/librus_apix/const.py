@@ -14,7 +14,8 @@ SCAN_INTERVAL = timedelta(hours=2)
 # koordynatorze). Podbijaj, gdy zmieniasz ksztalt kluczy — cache zostaje, ale
 # kazda dziedzina zostanie od nowa tylko zapamietana (bez zdarzen). Nie myl z
 # STORAGE_VERSION w _data_store.py (format pliku, jego zmiana kasuje cache).
-SEEN_SCHEMA = 1
+# 2: oceny punktowe i opisowe nienumeryczne (pakiet ocen) — nowe wpisy w liscie ocen.
+SEEN_SCHEMA = 2
 
 # Default values
 DEFAULT_MESSAGES_COUNT = 10
