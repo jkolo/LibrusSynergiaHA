@@ -8,6 +8,7 @@ Only the list endpoint is used — `homework_detail` is never called.
 
 from __future__ import annotations
 
+from custom_components.librus_apix.time_utils import today
 from datetime import date, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -45,8 +46,8 @@ def _hw(completion: str, przedmiot: str = "matematyka", task: str = "2026-09-20 
 
 
 async def test_maps_homework_and_sorts_by_due_date(hass, client):
-    later = (date.today() + timedelta(days=5)).isoformat()
-    sooner = (date.today() + timedelta(days=2)).isoformat()
+    later = (today() + timedelta(days=5)).isoformat()
+    sooner = (today() + timedelta(days=2)).isoformat()
     items = [_hw(f"{later} piątek", "polski"), _hw(f"{sooner} wtorek")]
     with patch(
         "custom_components.librus_apix.get_homework", return_value=items
@@ -54,14 +55,14 @@ async def test_maps_homework_and_sorts_by_due_date(hass, client):
         result = await client.async_get_homework(days_ahead=30)
 
     _, date_from, date_to = mock_get.call_args.args
-    assert date_from == date.today().isoformat()
-    assert date_to == (date.today() + timedelta(days=30)).isoformat()
+    assert date_from == today().isoformat()
+    assert date_to == (today() + timedelta(days=30)).isoformat()
 
     assert [h["subject"] for h in result] == ["matematyka", "polski"]
     first = result[0]
     assert first["due_date"] == sooner
     assert first["due_date_raw"] == f"{sooner} wtorek"
-    assert first["days_until"] == 2
+    assert "days_until" not in first
     assert first["task_date"] == "2026-09-20"
     assert first["teacher"] == "Jan Kowalski"
     assert first["subject"] == "matematyka"
@@ -72,7 +73,7 @@ async def test_maps_homework_and_sorts_by_due_date(hass, client):
 
 
 async def test_polish_date_format_is_parsed(hass, client):
-    due = date.today() + timedelta(days=3)
+    due = today() + timedelta(days=3)
     with patch(
         "custom_components.librus_apix.get_homework",
         return_value=[_hw(due.strftime("%d.%m.%Y"))],
@@ -82,7 +83,7 @@ async def test_polish_date_format_is_parsed(hass, client):
 
 
 async def test_unparseable_date_goes_last_with_none(hass, client):
-    due = (date.today() + timedelta(days=1)).isoformat()
+    due = (today() + timedelta(days=1)).isoformat()
     with patch(
         "custom_components.librus_apix.get_homework",
         return_value=[_hw("brak terminu"), _hw(due)],
@@ -90,7 +91,6 @@ async def test_unparseable_date_goes_last_with_none(hass, client):
         result = await client.async_get_homework()
     assert result[0]["due_date"] == due
     assert result[1]["due_date"] is None
-    assert result[1]["days_until"] is None
 
 
 async def test_parse_error_returns_none(hass, client):
@@ -124,7 +124,7 @@ def _row(przedmiot, nauczyciel, temat, kategoria, zadano, termin, nr="123456"):
 
 
 async def test_columns_through_the_real_library_parser(hass, client):
-    due = (date.today() + timedelta(days=4)).isoformat()
+    due = (today() + timedelta(days=4)).isoformat()
     html = (
         '<html><body><table class="decorated myHomeworkTable">'
         + _row("Matematyka", "Jan Kowalski", "Funkcje liniowe", "Zadanie domowe", "2026-09-20", due)

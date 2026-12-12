@@ -96,3 +96,33 @@ def mock_config_entry():
         data={"username": "test_user", "password": "test_password"},
         unique_id="test_user",
     )
+
+
+@pytest.fixture
+def set_now():
+    """Ustaw "teraz" HA (`dt_util.now`) bez zamrazania zegara petli zdarzen.
+
+    `freezer` zamraza tez `time.monotonic`, wiec `asyncio.sleep` w cyklu
+    koordynatora (pauzy miedzy fetcherami) wisialby. Zwraca funkcje, ktora
+    mozna wolac wielokrotnie (np. "po polnocy").
+    """
+    from datetime import datetime
+
+    from homeassistant.util import dt as dt_util
+
+    state = {"now": None}
+    real_now = dt_util.now
+
+    def _now(time_zone=None):
+        if state["now"] is None:
+            return real_now(time_zone)
+        return state["now"].astimezone(time_zone or dt_util.DEFAULT_TIME_ZONE)
+
+    def _set(iso: str):
+        value = datetime.fromisoformat(iso)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        state["now"] = value
+
+    with patch("homeassistant.util.dt.now", _now):
+        yield _set

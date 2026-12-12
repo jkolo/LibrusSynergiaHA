@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .event_helpers import last_event
+
 from collections import defaultdict
 from datetime import date, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -95,8 +97,8 @@ async def test_partial_schedule_is_not_seeded_nor_emitted(hass, fake_client) -> 
     fake_client.take_partial = MagicMock(return_value=set())
     await coordinator.async_refresh()
     assert {"schedule", "upcoming_exams"} <= coordinator._seeded
-    assert coordinator.consume_pending_event("new_schedule_event") is None
-    assert coordinator.consume_pending_event("new_exam") is None
+    assert last_event(coordinator, "new_schedule_event") is None
+    assert last_event(coordinator, "new_exam") is None
 
 
 async def test_partial_schedule_does_not_emit_when_already_seeded(
@@ -111,7 +113,7 @@ async def test_partial_schedule_does_not_emit_when_already_seeded(
 
     await coordinator.async_refresh()
 
-    assert coordinator.consume_pending_event("new_schedule_event") is None
+    assert last_event(coordinator, "new_schedule_event") is None
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +134,7 @@ async def test_grades_none_branch_emits_new_messages_and_saves(hass, fake_client
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.consume_pending_event("new_message")["href"] == "m1"
+    assert last_event(coordinator, "new_message")["href"] == "m1"
     coordinator.data_store.async_save.assert_called_once()
     assert coordinator.data["grades"]  # oceny z cache
 
@@ -152,7 +154,7 @@ async def test_grades_none_branch_clears_first_run_and_seeds(hass, fake_client) 
     assert "messages" in coordinator._seeded
     assert "grades" not in coordinator._seeded
     assert "behavior" not in coordinator._seeded
-    assert coordinator.consume_pending_event("new_message") is None  # seed only
+    assert last_event(coordinator, "new_message") is None  # seed only
     assert "messages" in coordinator.data_store.async_save.call_args.kwargs["seeded"]
 
 

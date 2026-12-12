@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .event_helpers import last_event
+
 from unittest.mock import AsyncMock
 
 import pytest
@@ -72,7 +74,7 @@ async def test_first_run_does_not_add_to_pending_events(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.consume_pending_event(EVENT_KEY_NEW_MESSAGE) is None
+    assert last_event(coordinator, EVENT_KEY_NEW_MESSAGE) is None
 
 
 async def test_second_run_new_message_fires_bus_event_with_initial_false(
@@ -111,7 +113,7 @@ async def test_second_run_pending_event_payload_has_href_and_initial(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    payload = coordinator.consume_pending_event(EVENT_KEY_NEW_MESSAGE)
+    payload = last_event(coordinator, EVENT_KEY_NEW_MESSAGE)
     assert payload is not None
     assert payload["href"] == "111"
     assert payload["initial"] is False

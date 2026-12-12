@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .event_helpers import last_event
+
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
@@ -40,10 +42,7 @@ async def _restart(hass, fake_client, store) -> LibrusDataUpdateCoordinator:
     """Nowy koordynator wystartowany z cache, jak async_setup_entry."""
     cached = await store.async_load()
     coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
-    coordinator.data = cached.data
-    coordinator._seed_seen_sets_from_data(coordinator.data)
-    coordinator._seeded = set(cached.seeded)
-    coordinator._first_run = False
+    coordinator.restore_from_cache(cached)
     return coordinator
 
 
@@ -68,7 +67,7 @@ async def test_failed_first_fetch_then_restart_then_fetch_emits_nothing(
     await second.async_refresh()
     await hass.async_block_till_done()
 
-    assert second.consume_pending_event("new_message") is None
+    assert last_event(second, "new_message") is None
     assert bus == []
     assert "messages" in second._seeded
 
@@ -76,7 +75,7 @@ async def test_failed_first_fetch_then_restart_then_fetch_emits_nothing(
     fake_client.async_get_messages = AsyncMock(return_value=[_msg(9)])
     await second.async_refresh()
     await hass.async_block_till_done()
-    assert second.consume_pending_event("new_message")["href"] == "m9"
+    assert last_event(second, "new_message")["href"] == "m9"
     assert [e["href"] for e in bus] == ["m9"]
 
 
@@ -93,14 +92,14 @@ async def test_domain_missing_from_seeded_only_seeds(hass, fake_client):
 
     await coordinator.async_refresh()
 
-    assert coordinator.consume_pending_event("new_grade") is None
+    assert last_event(coordinator, "new_grade") is None
     assert "grades" in coordinator._seeded
 
     fake_client.async_get_grades = AsyncMock(
         return_value=[_grade("Matematyka"), _grade("Historia"), _grade("Polski")]
     )
     await coordinator.async_refresh()
-    assert coordinator.consume_pending_event("new_grade")["subject"] == "Polski"
+    assert last_event(coordinator, "new_grade")["subject"] == "Polski"
 
 
 async def test_failed_domain_is_not_marked_seeded(hass, fake_client):
@@ -125,7 +124,7 @@ async def test_failed_fetch_does_not_emit_cached_items(hass, fake_client):
     fake_client.async_get_announcements = AsyncMock(return_value=None)
     await coordinator.async_refresh()
 
-    assert coordinator.consume_pending_event("new_announcement") is None
+    assert last_event(coordinator, "new_announcement") is None
 
 
 async def test_seeded_is_saved_with_data(hass, fake_client):

@@ -6,6 +6,8 @@ Fixture `behavior_points.html` pochodzi z forka procaktomasz/LibrusSynergiaHA
 
 from __future__ import annotations
 
+from .event_helpers import last_event
+
 from collections import defaultdict
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -180,14 +182,14 @@ async def test_coordinator_keeps_cached_behavior_on_failure(hass, coord_client) 
 async def test_new_behavior_entry_event_after_first_run(hass, coord_client) -> None:
     coordinator = LibrusDataUpdateCoordinator(hass, coord_client)
     await coordinator.async_refresh()  # seed
-    assert coordinator.consume_pending_event("new_behavior_entry") is None
+    assert last_event(coordinator, "new_behavior_entry") is None
 
     coord_client.async_get_behavior = AsyncMock(return_value=_behavior([ENTRY]))
 
     coord_client.async_get_completed_lessons = AsyncMock(return_value=[])
     await coordinator.async_refresh()
 
-    payload = coordinator.consume_pending_event("new_behavior_entry")
+    payload = last_event(coordinator, "new_behavior_entry")
     assert payload == {"type": "entry", **ENTRY}
 
 
@@ -200,7 +202,7 @@ async def test_behavior_grade_change_fires_event(hass, coord_client) -> None:
     )
     await coordinator.async_refresh()
 
-    assert coordinator.consume_pending_event("new_behavior_entry") == {
+    assert last_event(coordinator, "new_behavior_entry") == {
         "type": "grade", "field": "predicted_sem1", "grade": "bardzo dobre",
     }
 
@@ -212,7 +214,7 @@ async def test_existing_entries_on_first_run_do_not_fire(hass, coord_client) -> 
     await coordinator.async_refresh()
     await coordinator.async_refresh()
 
-    assert coordinator.consume_pending_event("new_behavior_entry") is None
+    assert last_event(coordinator, "new_behavior_entry") is None
 
 
 # ---------------------------------------------------------------------------

@@ -233,3 +233,69 @@ def test_is_school_day_ignores_teacher_absence():
         "is_day_off": False,
     }]
     assert is_school_day(monday, events) is True
+
+
+class TestNextSchoolStart:
+    def test_friday_evening_targets_monday_seven(self):
+        from custom_components.librus_apix.humanize import next_school_start
+
+        now = datetime(2026, 10, 9, 20, 0)  # piatek
+        assert next_school_start(now, []) == datetime(2026, 10, 12, 7, 0)
+
+    def test_skips_days_off_from_schedule(self):
+        from custom_components.librus_apix.humanize import next_school_start
+
+        now = datetime(2026, 10, 9, 20, 0)
+        schedule = [{"date": "2026-10-12", "is_day_off": True}]
+        assert next_school_start(now, schedule) == datetime(2026, 10, 13, 7, 0)
+
+    def test_school_day_before_seven_is_today(self):
+        from custom_components.librus_apix.humanize import next_school_start
+
+        now = datetime(2026, 10, 12, 5, 0)
+        assert next_school_start(now, []) == datetime(2026, 10, 12, 7, 0)
+
+    def test_after_seven_moves_to_next_school_day(self):
+        from custom_components.librus_apix.humanize import next_school_start
+
+        now = datetime(2026, 10, 12, 9, 0)
+        assert next_school_start(now, []) == datetime(2026, 10, 13, 7, 0)
+
+    def test_weekend_delay_ends_by_monday_morning(self):
+        """Sobota 10:00: 12 h * (1 ± 0,25) + jitter nie moze minac poniedzialku 7:00."""
+        from custom_components.librus_apix.humanize import next_school_start
+
+        now = datetime(2026, 10, 10, 10, 0)  # sobota
+        start = next_school_start(now, [])
+        for seed in range(100):
+            rng = random.Random(seed)
+            d = next_run_delay(
+                rng, base_minutes=120.0, jitter=0.25, quiet_hours=None,
+                is_school_day_now=False, off_school_multiplier=6.0, now=now,
+                next_school_start=start,
+            )
+            target = now + timedelta(seconds=d)
+            assert target <= start + timedelta(minutes=15)
+
+    def test_saturday_evening_target_not_after_monday_morning(self):
+        from custom_components.librus_apix.humanize import next_school_start
+
+        now = datetime(2026, 10, 10, 20, 0)  # sobota wieczor
+        start = next_school_start(now, [])
+        rng = random.Random(1)
+        d = next_run_delay(
+            rng, base_minutes=120.0, jitter=0.25, quiet_hours=None,
+            is_school_day_now=False, off_school_multiplier=6.0, now=now,
+            next_school_start=start,
+        )
+        assert now + timedelta(seconds=d) <= start + timedelta(minutes=15)
+
+    def test_school_day_ignores_next_school_start(self):
+        rng = random.Random(3)
+        now = datetime(2026, 10, 12, 10, 0)
+        d = next_run_delay(
+            rng, base_minutes=120.0, jitter=0.0, quiet_hours=None,
+            is_school_day_now=True, off_school_multiplier=6.0, now=now,
+            next_school_start=datetime(2026, 10, 12, 10, 30),
+        )
+        assert d == pytest.approx(120 * 60)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from custom_components.librus_apix.coordinator import _mark_days_off
+from custom_components.librus_apix.time_utils import today as _today
 
 from .test_coordinator import fake_client  # noqa: F401  (fixture)
 
@@ -42,7 +43,7 @@ def test_past_days_off_come_from_the_previous_timetable():
 
     from custom_components.librus_apix.coordinator import _past_days_off
 
-    today = date.today()
+    today = _today()
     iso = lambda n: (today + timedelta(days=n)).isoformat()  # noqa: E731
     previous = [
         {"date": iso(-2), "day_off": True},   # miniony dzien wolny
@@ -60,8 +61,8 @@ async def test_coordinator_keeps_this_weeks_past_day_off(hass, fake_client):
 
     from custom_components.librus_apix.coordinator import LibrusDataUpdateCoordinator
 
-    past = (date.today() - timedelta(days=1)).isoformat()
-    future = (date.today() + timedelta(days=1)).isoformat()
+    past = (_today() - timedelta(days=1)).isoformat()
+    future = (_today() + timedelta(days=1)).isoformat()
     day_off = {"date": past, "title": "Ferie", "subject": "", "is_day_off": True,
                "is_exam": False, "event_type": "day_off"}
     fake_client.async_get_schedule_events = AsyncMock(return_value=[day_off])

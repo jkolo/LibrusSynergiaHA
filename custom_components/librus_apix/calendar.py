@@ -13,7 +13,6 @@ Cztery kalendarze per config_entry (per dziecko):
 from __future__ import annotations
 
 import logging
-import unicodedata
 from datetime import date as _date, datetime, time, timedelta
 from typing import Any
 
@@ -24,6 +23,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .entity import LibrusBaseEntity
+from .lesson_tags import lesson_tag
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -175,50 +175,12 @@ def _schedule_event_to_calendar_event(event_dict: dict) -> CalendarEvent | None:
     )
 
 
-# Klucze `info` z planu lekcji Librusa (tekst dymka) -> tag w summary.
-# Kolejnosc = priorytet: dzien wolny > odwolane > przesuniecie > zastepstwo.
-_LESSON_INFO_TAGS = (
-    ("dzien wolny", ("WOLNE", "🏖️")),
-    ("odwolan", ("ODWOLANE", "❌")),
-    ("przesuni", ("PRZESUNIETA", "↔️")),
-    ("zastep", ("ZASTEPSTWO", "🔄")),
-)
-_TAG_DAY_OFF = ("WOLNE", "🏖️")
-_TAG_CANCELLED = ("ODWOLANE", "❌")
 _SWAP_LABELS = (
     ("teacher_swap", "Nauczyciel"),
     ("subject_swap", "Przedmiot"),
     ("classroom_swap", "Sala"),
     ("date_added", "Dodano"),
 )
-
-
-def _fold(text: str) -> str:
-    """Male litery bez polskich znakow (ł -> l nie rozklada sie w NFKD)."""
-    text = text.lower().replace("ł", "l")
-    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
-
-
-def _lesson_tag(
-    info: dict, *, struck: bool = False, day_off: bool = False
-) -> tuple[str, str] | None:
-    """Tag lekcji: dzien wolny > przekreslona/odwolana > przesunieta > zastepstwo.
-
-    `day_off` (dzien wolny z terminarza) i `struck` (lekcja przeniesiona stad,
-    nic w zamian — komorka tylko z przekreslonym wpisem) wygrywaja z tekstem
-    dymka: przekreslona komorka ma tez klucz "przesuniecie", a to odwolanie.
-    """
-    if day_off:
-        return _TAG_DAY_OFF
-    keys = [_fold(str(k)) for k in info]
-    if any("dzien wolny" in k for k in keys):
-        return _TAG_DAY_OFF
-    if struck:
-        return _TAG_CANCELLED
-    for fragment, tag in _LESSON_INFO_TAGS:
-        if any(fragment in k for k in keys):
-            return tag
-    return None
 
 
 def _lesson_info_text(key: str, value: Any) -> str:
@@ -269,7 +231,7 @@ def _lesson_to_calendar_event(period: dict) -> CalendarEvent | None:
     if period.get("struck"):
         desc_parts.append("Lekcja przekreślona w planie (odwołana lub przeniesiona)")
     description = "\n".join(desc_parts)
-    tag = _lesson_tag(
+    tag = lesson_tag(
         info, struck=bool(period.get("struck")), day_off=bool(period.get("day_off"))
     )
     if tag:
@@ -413,6 +375,13 @@ def _homework_to_calendar_event(raw: dict) -> CalendarEvent | None:
     )
 
 
+def _as_datetime(value: _date | datetime) -> datetime:
+    """Data calodzienna jako polnoc w strefie HA; datetime bez zmian."""
+    if isinstance(value, datetime):
+        return value
+    return datetime.combine(value, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+
 class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
     """Base class for Librus calendar entities."""
 
@@ -434,11 +403,7 @@ class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
             ev = self._convert(raw)
             if ev is None:
                 continue
-            event_end = ev.end
-            if isinstance(event_end, _date) and not isinstance(event_end, datetime):
-                event_end_dt = datetime.combine(event_end, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-            else:
-                event_end_dt = event_end
+            event_end_dt = _as_datetime(ev.end)
             if event_end_dt <= now:
                 continue  # past event
             if next_event is None:
@@ -446,19 +411,7 @@ class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
                 continue
             # Keep the earliest future event (list may be sorted, but we
             # don't rely on that contract).
-            current_start = next_event.start
-            new_start = ev.start
-            current_dt = (
-                datetime.combine(current_start, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-                if isinstance(current_start, _date) and not isinstance(current_start, datetime)
-                else current_start
-            )
-            new_dt = (
-                datetime.combine(new_start, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-                if isinstance(new_start, _date) and not isinstance(new_start, datetime)
-                else new_start
-            )
-            if new_dt < current_dt:
+            if _as_datetime(ev.start) < _as_datetime(next_event.start):
                 next_event = ev
         return next_event
 
@@ -473,14 +426,10 @@ class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
             ev = self._convert(raw)
             if ev is None:
                 continue
-            event_start = ev.start
-            if isinstance(event_start, _date) and not isinstance(event_start, datetime):
-                event_dt = datetime.combine(event_start, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-            else:
-                event_dt = event_start
-            if event_dt < start_date or event_dt > end_date:
-                continue
-            out.append(ev)
+            # Nakladanie przedzialow: trwajaca lekcja (start przed oknem, koniec
+            # w oknie) tez trafia do wyniku; wpis calodzienny liczy sie od 00:00.
+            if _as_datetime(ev.end) > start_date and _as_datetime(ev.start) < end_date:
+                out.append(ev)
         return out
 
 

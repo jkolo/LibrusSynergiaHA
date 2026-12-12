@@ -30,6 +30,10 @@ class LibrusCache:
     seeded: frozenset[str]
     # Cache zapisala inna wersja integracji — warto odswiezyc dane szybko.
     version_changed: bool
+    # Ostatni znany symbol wpisow frekwencji (puste, gdy schemat kluczy sie zmienil).
+    absence_symbols: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Miesiace terminarza z ostatniego kompletnego cyklu ("YYYY-MM").
+    schedule_months: frozenset[str] = frozenset()
 
 
 class LibrusDataStore:
@@ -69,15 +73,22 @@ class LibrusDataStore:
             if saved_at is None:
                 return None
             data = self._from_json_safe(raw.get("data") or {})
-            seeded = (
-                frozenset(raw.get("_seeded") or [])
-                if raw.get("_seen_schema") == SEEN_SCHEMA
-                else frozenset()
+            same_schema = raw.get("_seen_schema") == SEEN_SCHEMA
+            seeded = frozenset(raw.get("_seeded") or []) if same_schema else frozenset()
+            schedule_months = (
+                frozenset(raw.get("_schedule_months") or []) if same_schema else frozenset()
+            )
+            absence_symbols = (
+                {str(k): str(v) for k, v in (raw.get("_absence_symbols") or {}).items()}
+                if same_schema
+                else {}
             )
             return LibrusCache(
                 data=data,
                 saved_at=saved_at,
                 seeded=seeded,
+                absence_symbols=absence_symbols,
+                schedule_months=schedule_months,
                 version_changed=(
                     raw.get("_integration_version") != self._integration_version
                 ),
@@ -92,6 +103,8 @@ class LibrusDataStore:
         timestamp: datetime,
         *,
         seeded: Iterable[str] = (),
+        absence_symbols: dict[str, str] | None = None,
+        schedule_months: Iterable[str] = (),
     ) -> None:
         """Zapisz coordinator.data, timestamp i stan zapamietanych dziedzin."""
         try:
@@ -100,6 +113,8 @@ class LibrusDataStore:
                 "_seen_schema": SEEN_SCHEMA,
                 "_integration_version": self._integration_version,
                 "_seeded": sorted(seeded),
+                "_absence_symbols": dict(absence_symbols or {}),
+                "_schedule_months": sorted(schedule_months),
                 "data": self._to_json_safe(data),
             })
         except (TypeError, ValueError) as err:

@@ -160,6 +160,9 @@
       "new_note": {
         "name": "Nowa uwaga"
       },
+      "new_timetable_change": {
+        "name": "Zmiana w planie lekcji"
+      },
       "new_behavior_entry": {
         "name": "Nowy wpis z zachowania"
       }

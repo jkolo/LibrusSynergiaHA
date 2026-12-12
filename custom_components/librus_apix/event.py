@@ -2,7 +2,8 @@
 
 Replaces the legacy `hass.bus.fire` mechanism. Each event entity (`new_grade`,
 `new_message`, `new_exam`, `new_announcement`, `new_absence`, `new_homework`,
-`new_schedule_event`, `new_note`, `new_behavior_entry`) reads pending
+`new_schedule_event`, `new_note`, `new_behavior_entry`,
+`new_timetable_change`) reads pending
 payloads from the coordinator on every refresh — when present, it triggers
 an event of type `"new"` carrying the payload as attributes.
 
@@ -14,6 +15,7 @@ the latest event without a custom template.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +28,9 @@ from .coordinator import LibrusDataUpdateCoordinator
 from .entity import LibrusBaseEntity
 
 PARALLEL_UPDATES = 0
+
+# Odstep miedzy zdarzeniami jednego cyklu (stan = znacznik czasu w ms).
+_EVENT_GAP = 0.005
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -83,6 +88,12 @@ EVENTS: tuple[LibrusEventEntityDescription, ...] = (
         event_types=["new"],
     ),
     LibrusEventEntityDescription(
+        key="new_timetable_change",
+        translation_key="new_timetable_change",
+        icon="mdi:swap-horizontal",
+        event_types=["new"],
+    ),
+    LibrusEventEntityDescription(
         key="new_behavior_entry",
         translation_key="new_behavior_entry",
         icon="mdi:emoticon-outline",
@@ -108,11 +119,31 @@ class LibrusEvent(LibrusBaseEntity, EventEntity):
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        """Pop and emit pending event for this entity's key, if any."""
-        pending = self.coordinator.consume_pending_event(self.entity_description.key)
-        if pending is not None:
-            self._trigger_event("new", pending)
-        super()._handle_coordinator_update()
+        """Emit every pending event of this entity's key (oldest first).
+
+        Kazdy element dostaje wlasny zapis stanu (N zdarzen = N `state_changed`),
+        a stan encji zdarzenia to znacznik czasu z dokladnoscia do ms — kolejne
+        elementy dzieli `_EVENT_GAP` sekundy, zeby kazdy mial inny stan i
+        wyzwalacze `to:`/`from:` widzialy wszystkie.
+        """
+        pending = self.coordinator.consume_pending_events(self.entity_description.key)
+        if not pending:
+            super()._handle_coordinator_update()
+            return
+        if len(pending) == 1:
+            self._trigger_event("new", pending[0])
+            self.async_write_ha_state()
+            return
+        self.hass.async_create_task(self._async_emit(pending), eager_start=True)
+
+    async def _async_emit(self, pending: list[dict[str, Any]]) -> None:
+        for index, payload in enumerate(pending):
+            if index:
+                await asyncio.sleep(_EVENT_GAP)
+            if self.hass is None:  # encja usunieta w trakcie
+                return
+            self._trigger_event("new", payload)
+            self.async_write_ha_state()
 
 
 async def async_setup_entry(

@@ -17,7 +17,9 @@ SCAN_INTERVAL = timedelta(hours=2)
 # 2: oceny punktowe i opisowe nienumeryczne (pakiet ocen) — nowe wpisy w liscie ocen.
 # 3: klucz wpisu terminarza = href; klucz zadania domowego po zamianie pol
 #    subject/topic (pakiet parserow planu i terminarza).
-SEEN_SCHEMA = 3
+# 4: klucz oceny z kategoria, klucz nieobecnosci = href (albo data/lekcja/
+#    przedmiot) + zapamietany symbol, klucze zmian planu lekcji.
+SEEN_SCHEMA = 4
 
 # Default values
 DEFAULT_MESSAGES_COUNT = 10

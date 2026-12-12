@@ -99,6 +99,29 @@ def is_school_day(today: date, schedule_events: list[dict] | None) -> bool:
     return True
 
 
+SCHOOL_START = time(7, 0)
+_SCHOOL_START_LOOKAHEAD_DAYS = 60
+
+
+def next_school_start(
+    now: datetime,
+    schedule_events: list[dict] | None,
+    school_start: time = SCHOOL_START,
+) -> datetime | None:
+    """Najblizszy poczatek dnia nauki (domyslnie 7:00) po `now`.
+
+    Dzien nauki wg `is_school_day` (weekend i dni wolne z terminarza
+    odpadaja). None, gdy w kolejnych 60 dniach nie ma zadnego (np. terminarz
+    z ferii/wakacji bez konca) — wolajacy zostaje wtedy przy zwyklym mnoznikiem.
+    """
+    for offset in range(_SCHOOL_START_LOOKAHEAD_DAYS):
+        day = now.date() + timedelta(days=offset)
+        start = datetime.combine(day, school_start, tzinfo=now.tzinfo)
+        if start > now and is_school_day(day, schedule_events):
+            return start
+    return None
+
+
 def _in_quiet_hours(t: time, quiet: tuple[time, time]) -> bool:
     """True if `t` falls inside [quiet_start, quiet_end), supporting wraparound."""
     start, end = quiet
@@ -117,11 +140,14 @@ def next_run_delay(
     is_school_day_now: bool,
     off_school_multiplier: float,
     now: datetime,
+    next_school_start: datetime | None = None,
 ) -> float:
     """Return seconds until the next refresh.
 
     1. `effective_base = base_minutes * (off_school_multiplier if not is_school_day_now else 1)`.
-    2. Apply ±`jitter` around `effective_base`.
+    2. Apply ±`jitter` around `effective_base`. Poza dniem nauki cel nie
+       wypada po `next_school_start` + 0-15 min (12 h w sobote wieczor
+       przeskakiwalo poniedzialkowy poranek).
     3. If `quiet_hours` is set and the resulting target falls inside the
        quiet window, push the target forward to a random 0–15 min after
        `quiet_end`.
@@ -132,6 +158,9 @@ def next_run_delay(
     delta = rng.uniform(-jitter, jitter)
     delay_minutes = effective_base * (1.0 + delta)
     delay_seconds = delay_minutes * 60.0
+    if not is_school_day_now and next_school_start is not None:
+        cap = (next_school_start - now).total_seconds() + rng.uniform(0.0, 15.0 * 60.0)
+        delay_seconds = min(delay_seconds, cap)
 
     if quiet_hours is not None:
         target = now + timedelta(seconds=delay_seconds)

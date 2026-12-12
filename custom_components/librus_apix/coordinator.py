@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
@@ -43,10 +42,13 @@ from .const import (
     SCAN_INTERVAL,
 )
 from .grade_corrections import link_grade_corrections
+from .lesson_tags import TAG_KINDS, lesson_tag
+from .time_utils import days_until, is_recent, schedule_months_ahead, today as _today
 from .humanize import (
     is_school_day,
     jitter_pause_seconds,
     next_run_delay,
+    next_school_start,
     random_endpoint_order,
 )
 
@@ -56,10 +58,6 @@ if TYPE_CHECKING:
     from ._message_store import ReadMessagesStore
 
 _LOGGER = logging.getLogger(__name__)
-
-# Trim seen-id sets to this many entries (LRU). A long-running HA instance
-# would otherwise let these grow unbounded over months/years.
-_MAX_SEEN_ITEMS = 500
 
 # Defaults for the human-like scheduler. PR 6 makes them user-tunable
 # via OptionsFlow; for now they're hard-coded constants.
@@ -87,9 +85,13 @@ ISSUE_PARSER_FALLBACK = "librus_parser_fallback"
 _PARSER_FALLBACK_THRESHOLD = 3
 ISSUE_AUTH_FAILED = "auth_failed"
 
+# Limit kolejki zdarzen jednego klucza na cykl (np. pierwszy cykl po dlugiej
+# przerwie); starsze ponad limit sa odrzucane z ostrzezeniem.
+_MAX_PENDING_EVENTS = 10
+
 # Event entity keys (v3.0). Replace the legacy `hass.bus.fire` mechanism —
 # the coordinator now buffers payloads and event entities consume them via
-# `consume_pending_event(key)` in their listener.
+# `consume_pending_events(key)` in their listener.
 EVENT_KEY_NEW_MESSAGE = "new_message"
 EVENT_KEY_NEW_GRADE = "new_grade"
 EVENT_KEY_NEW_EXAM = "new_exam"
@@ -99,6 +101,7 @@ EVENT_KEY_NEW_HOMEWORK = "new_homework"
 EVENT_KEY_NEW_SCHEDULE_EVENT = "new_schedule_event"
 EVENT_KEY_NEW_NOTE = "new_note"
 EVENT_KEY_NEW_BEHAVIOR_ENTRY = "new_behavior_entry"
+EVENT_KEY_NEW_TIMETABLE_CHANGE = "new_timetable_change"
 EVENT_KEYS = (
     EVENT_KEY_NEW_MESSAGE,
     EVENT_KEY_NEW_GRADE,
@@ -109,6 +112,7 @@ EVENT_KEYS = (
     EVENT_KEY_NEW_SCHEDULE_EVENT,
     EVENT_KEY_NEW_NOTE,
     EVENT_KEY_NEW_BEHAVIOR_ENTRY,
+    EVENT_KEY_NEW_TIMETABLE_CHANGE,
 )
 
 
@@ -116,7 +120,7 @@ EVENT_KEYS = (
 # i wlasnym stanem "zapamietana" w `_seeded`.
 SEED_DOMAINS = (
     "messages", "grades", "upcoming_exams", "schedule", "announcements",
-    "attendance", "homework", "notes", "behavior",
+    "attendance", "homework", "notes", "behavior", "timetable",
 )
 
 
@@ -140,14 +144,45 @@ def _short_description(text: str) -> str:
     return text[: _EVENT_DESCRIPTION_MAX - 1] + "…"
 
 
-def _absence_key(att: dict) -> tuple:
-    """Identity of an absence/lateness entry."""
-    return (
-        att.get("date", ""),
-        att.get("subject", ""),
-        att.get("period"),
-        att.get("symbol", ""),
-    )
+# Symbole frekwencji, ktore daja zdarzenie `new_absence`: nieobecnosc
+# (nb/u), spoznienie (sp) i zwolnienie (zw).
+_TRACKED_ATTENDANCE = ("is_absence", "is_late", "is_release")
+_MAX_ABSENCE_SYMBOLS = 1000
+
+
+def _absence_key(att: dict) -> str:
+    """Identity of an attendance entry: Librus link, else (date, lesson, subject).
+
+    Symbol nie nalezy do klucza — usprawiedliwienie (`nb` -> `u`) to ten sam
+    wpis w nowym stanie, a nie nowy wpis.
+    """
+    if href := att.get("href"):
+        return href
+    return f"{att.get('date', '')}|{att.get('period')}|{att.get('subject', '')}"
+
+
+def _is_tracked_attendance(att: dict) -> bool:
+    return any(att.get(flag) for flag in _TRACKED_ATTENDANCE)
+
+
+def _grade_keys(grades: list[dict]) -> list[tuple]:
+    """Klucze ocen rownolegle do listy: (przedmiot, data, ocena, kategoria, n).
+
+    `n` to numer wystapienia identycznej czworki, wiec dwie takie same oceny
+    tego dnia (np. dwa "+") to dwa wpisy. Zmiana kategorii istniejacej oceny
+    daje nowy klucz — swiadomie akceptowane.
+    """
+    counts: dict[tuple, int] = {}
+    keys = []
+    for grade in grades:
+        base = (
+            grade["subject"], grade["date"], grade["grade"],
+            grade.get("category", ""),
+        )
+        n = counts.get(base, 0)
+        counts[base] = n + 1
+        keys.append((*base, n))
+    return keys
 
 
 def _schedule_key(ev: dict) -> tuple:
@@ -232,42 +267,59 @@ def _mark_days_off(
 
 def _past_days_off(timetable: list[dict] | None) -> set[str]:
     """Daty minionych dni oznaczonych `day_off` w poprzednim planie."""
-    today = date.today().isoformat()
+    today = _today().isoformat()
     return {
         p["date"] for p in timetable or []
         if p.get("day_off") and p.get("date") and p["date"] < today
     }
 
 
-def _is_recent(date_str: str) -> bool:
-    """Return True if `date_str` parses to today or yesterday."""
-    if not date_str:
-        return False
-    yesterday = date.today() - timedelta(days=1)
-    for fmt in (
-        "%d.%m.%Y %H:%M:%S",
-        "%d.%m.%Y %H:%M",
-        "%d.%m.%Y",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%d",
-    ):
-        try:
-            d = datetime.strptime(date_str.strip(), fmt).date()
-            return d >= yesterday
-        except ValueError:
+def _horizon_months() -> set[str]:
+    """Miesiace ("YYYY-MM") terminarza w biezacym horyzoncie pobierania."""
+    start = _today().replace(day=1)
+    months = set()
+    for offset in range(schedule_months_ahead()):
+        index = start.year * 12 + start.month - 1 + offset
+        months.add(f"{index // 12:04d}-{index % 12 + 1:02d}")
+    return months
+
+
+def _timetable_changes(timetable: list[dict] | None) -> dict[tuple, dict]:
+    """Zmiany w planie: {klucz: lekcja}, bez powtorzen.
+
+    Klucz (data, numer lekcji, kod tagu) dla zastepstwa/odwolania/przesuniecia,
+    a dzien wolny to jeden klucz (data, "day_off") na dzien (nie na lekcje).
+    Lekcje o tym samym kluczu (np. grupy) licza sie raz.
+    """
+    changes: dict[tuple, dict] = {}
+    for period in timetable or []:
+        tag = lesson_tag(
+            period.get("info") or {},
+            struck=bool(period.get("struck")),
+            day_off=bool(period.get("day_off")),
+        )
+        if tag is None:
             continue
-    return False
+        code = tag[0]
+        if code == "WOLNE":
+            key = (period.get("date", ""), "day_off")
+        else:
+            key = (period.get("date", ""), period.get("lesson_number"), code)
+        if key not in changes or (
+            code == "WOLNE"
+            and (period.get("lesson_number") or 99)
+            < (changes[key].get("lesson_number") or 99)
+        ):
+            changes[key] = period
+    return changes
 
 
-def _add_lru(items: OrderedDict[Any, None], key: Any) -> None:
-    """Add an item to an OrderedDict-as-LRU set, evicting oldest if over cap."""
-    if key in items:
-        items.move_to_end(key)
-    else:
-        items[key] = None
-        if len(items) > _MAX_SEEN_ITEMS:
-            items.popitem(last=False)
+_is_recent = is_recent
+
+
+def _add_seen(items: dict[Any, None], key: Any) -> None:
+    """Dodaj klucz do zbioru "widziane" (dict zachowuje kolejnosc, bez limitu)."""
+    items[key] = None
 
 
 class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -300,15 +352,24 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "attendance_stats", "lesson_topics",
         )}
         self._last_full_refresh: datetime | None = None
-        self._seen_message_hrefs: OrderedDict[str, None] = OrderedDict()
-        self._seen_grade_ids: OrderedDict[tuple, None] = OrderedDict()
-        self._seen_exam_ids: OrderedDict[tuple, None] = OrderedDict()
-        self._seen_announcement_keys: OrderedDict[tuple, None] = OrderedDict()
-        self._seen_absence_keys: OrderedDict[tuple, None] = OrderedDict()
-        self._seen_homework_keys: OrderedDict[tuple, None] = OrderedDict()
-        self._seen_schedule_keys: OrderedDict[tuple, None] = OrderedDict()
-        self._seen_note_ids: OrderedDict[Any, None] = OrderedDict()
-        self._seen_behavior_keys: OrderedDict[tuple, None] = OrderedDict()
+        self._seen_message_hrefs: dict[str, None] = {}
+        self._seen_grade_ids: dict[tuple, None] = {}
+        self._seen_exam_ids: dict[tuple, None] = {}
+        self._seen_announcement_keys: dict[tuple, None] = {}
+        self._seen_absence_keys: dict[str, None] = {}
+        # Ostatni znany symbol kazdego wpisu frekwencji (klucz z `_absence_key`);
+        # trwale w cache, zeby usprawiedliwienie po restarcie nie zginelo.
+        self._absence_symbols: dict[str, str] = {}
+        self._seen_homework_keys: dict[tuple, None] = {}
+        self._seen_schedule_keys: dict[tuple, None] = {}
+        self._seen_note_ids: dict[Any, None] = {}
+        self._seen_behavior_keys: dict[tuple, None] = {}
+        self._seen_timetable_keys: dict[tuple, None] = {}
+        # Miesiace terminarza z ostatniego kompletnego cyklu ("YYYY-MM", trwale
+        # w cache): wpisy miesiaca, ktory dopiero wszedl w horyzont, istnieja
+        # od tygodni, wiec sa tylko seedowane (bez zdarzen).
+        self._schedule_months: set[str] = set()
+        self._entering_months: set[str] = set()
         # Dziedziny juz raz poprawnie pobrane i zapamietane (trwale w cache);
         # dopiero potem emituja zdarzenia. `_first_run` tylko pomija jitter.
         self._seeded: set[str] = set()
@@ -318,10 +379,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # (Librus likely changed HTML/CSS, breaking the parser).
         self._consecutive_total_failures: int = 0
         self._consecutive_parser_fallbacks: int = 0
-        # Pending events buffer — coordinator stuffs latest unconsumed payload
-        # per event key here; event entities pop it in their listener and
-        # call `_trigger_event`. Replaces v2.x `hass.bus.fire` mechanism.
-        self._pending_events: dict[str, dict[str, Any]] = {}
+        # Pending events buffer — coordinator stuffs unconsumed payloads per
+        # event key here (list, oldest first); event entities pop them in
+        # their listener and call `_trigger_event` for each.
+        self._pending_events: dict[str, list[dict[str, Any]]] = {}
         self._rng = rng or random.Random()
         # Custom scheduler state — see _schedule_next_refresh / async_shutdown.
         self._unsub_next: CALLBACK_TYPE | None = None
@@ -400,41 +461,61 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(kind))
 
     def _seed_domain(self, domain: str, data: dict[str, Any]) -> None:
-        """Zapamietaj elementy dziedziny `domain` z `data` bez emitowania zdarzen."""
+        """Zapamietaj elementy dziedziny `domain` z `data` bez emitowania zdarzen.
+
+        "Widziane" = klucze z ostatnich kompletnych danych dziedziny — zbior
+        jest podmieniany w calosci przy kazdym kompletnym cyklu (nowe = obecne
+        minus widziane), wiec nie ma limitu, ktory przy >N kluczach robilby
+        z kazdego wpisu "nowy". Wyjatek: wiadomosci pobieramy przyrostowo, wiec
+        ich href-y tylko przybywaja.
+        """
         if domain == "messages":
             for msg in data.get("messages", []) or []:
-                _add_lru(self._seen_message_hrefs, msg.get("href", ""))
+                _add_seen(self._seen_message_hrefs, msg.get("href", ""))
         elif domain == "grades":
-            for grade in data.get("grades", []) or []:
-                _add_lru(
-                    self._seen_grade_ids,
-                    (grade["subject"], grade["date"], grade["grade"]),
-                )
+            self._seen_grade_ids = dict.fromkeys(_grade_keys(data.get("grades") or []))
         elif domain == "upcoming_exams":
-            for exam in data.get("upcoming_exams", []) or []:
-                _add_lru(self._seen_exam_ids, _schedule_key(exam))
+            self._seen_exam_ids = dict.fromkeys(
+                _schedule_key(e) for e in data.get("upcoming_exams") or []
+            )
         elif domain == "announcements":
-            for ann in data.get("announcements", []) or []:
-                _add_lru(
-                    self._seen_announcement_keys,
-                    (ann.get("date", ""), ann.get("title", "")),
-                )
+            self._seen_announcement_keys = dict.fromkeys(
+                (a.get("date", ""), a.get("title", ""))
+                for a in data.get("announcements") or []
+            )
         elif domain == "attendance":
-            for att in data.get("attendance", []) or []:
-                if att.get("is_absence") or att.get("is_late"):
-                    _add_lru(self._seen_absence_keys, _absence_key(att))
+            tracked = [a for a in data.get("attendance") or [] if _is_tracked_attendance(a)]
+            self._seen_absence_keys = dict.fromkeys(_absence_key(a) for a in tracked)
+            for att in tracked:
+                self._set_absence_symbol(_absence_key(att), att.get("symbol", ""))
         elif domain == "homework":
-            for hw in data.get("homework", []) or []:
-                _add_lru(self._seen_homework_keys, _homework_key(hw))
+            self._seen_homework_keys = dict.fromkeys(
+                _homework_key(h) for h in data.get("homework") or []
+            )
         elif domain == "schedule":
-            for ev in data.get("schedule", []) or []:
-                _add_lru(self._seen_schedule_keys, _schedule_key(ev))
+            self._seen_schedule_keys = dict.fromkeys(
+                _schedule_key(e) for e in data.get("schedule") or []
+            )
         elif domain == "notes":
-            for note in data.get("notes", []) or []:
-                _add_lru(self._seen_note_ids, note.get("id"))
+            self._seen_note_ids = dict.fromkeys(
+                n.get("id") for n in data.get("notes") or []
+            )
         elif domain == "behavior":
-            for key in _behavior_keys(data.get("behavior")):
-                _add_lru(self._seen_behavior_keys, key)
+            self._seen_behavior_keys = dict.fromkeys(_behavior_keys(data.get("behavior")))
+        elif domain == "timetable":
+            self._seen_timetable_keys = dict.fromkeys(
+                _timetable_changes(data.get("timetable"))
+            )
+
+    def restore_from_cache(self, cached: Any) -> None:
+        """Start z cache (`LibrusCache`): dane, seen-sety i stan zapamietanych dziedzin."""
+        self.data = cached.data
+        self._seed_seen_sets_from_data(cached.data)
+        self._seeded = set(cached.seeded)
+        # Zapamietane symbole frekwencji maja pierwszenstwo przed tymi z danych.
+        self._absence_symbols.update(cached.absence_symbols)
+        self._schedule_months = set(cached.schedule_months)
+        self._first_run = False
 
     def _seed_seen_sets_from_data(self, data: dict[str, Any]) -> None:
         """Seed seen-sets z danych (np. cache po starcie) bez zdarzen.
@@ -496,6 +577,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 OPT_OFF_SCHOOL_MULTIPLIER, DEFAULT_OFF_SCHOOL_MULTIPLIER
             )
             jitter = opts.get(OPT_JITTER, DEFAULT_JITTER)
+            school_start = (
+                None if school_day_now else next_school_start(now, schedule)
+            )
         else:
             # Legacy mode — fixed cadence, no jitter, no quiet hours, no
             # off-school slowdown. Useful for debugging or when the user
@@ -504,6 +588,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             quiet = None
             multiplier = 1.0
             jitter = 0.0
+            school_start = None
 
         base = opts.get(OPT_BASE_MINUTES, DEFAULT_BASE_MINUTES)
         delay = next_run_delay(
@@ -514,6 +599,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             is_school_day_now=school_day_now,
             off_school_multiplier=multiplier,
             now=now,
+            next_school_start=school_start,
         )
         # Po pierwszym odrzuceniu hasla nastepna proba w oknie backoffu, nie
         # za pelny interwal — prawdziwie zmienione haslo nie czeka godzinami.
@@ -527,6 +613,15 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_next = async_call_later(
             self.hass, delay, self._scheduled_refresh
         )
+
+    @callback
+    def midnight_tick(self, _now: datetime) -> None:
+        """Polnoc w strefie HA: encje przeliczaja "dzis" z danych, bez pobierania.
+
+        `days_until`, liczniki "za N dni" i filtry minionych wpisow sa liczone
+        przy odczycie, wiec wystarczy powiadomic encje.
+        """
+        self.async_update_listeners()
 
     async def _scheduled_refresh(self, _now) -> None:
         """Async callback fired by async_call_later — refresh + reschedule."""
@@ -598,7 +693,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Fetch the full schedule once: sensor.zapowiedzi uses only
                 # exam events, calendar.terminarz uses everything.
                 "schedule": lambda: self.client.async_get_schedule_events(
-                    months_ahead=2,
+                    months_ahead=schedule_months_ahead(),
                     only_exams=False,
                     previous=(self.data or {}).get("schedule"),
                 ),
@@ -654,8 +749,15 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             messages = results["messages"]
             schedule_all = results["schedule"]
+            # `schedule` zawiera tez minione dni biezacego miesiaca; sprawdziany
+            # dla next_exam/new_exam sa tylko od dzis (sensory dodatkowo
+            # odsiewaja je o polnocy, bez pobrania).
+            today_iso = _today().isoformat()
             upcoming_exams = (
-                [e for e in schedule_all if e.get("is_exam")]
+                [
+                    e for e in schedule_all
+                    if e.get("is_exam") and e.get("date", "") >= today_iso
+                ]
                 if schedule_all is not None
                 else None
             )
@@ -755,6 +857,14 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ("homework", homework is not None),
                     ("notes", notes is not None),
                     ("behavior", behavior is not None and grades is not None),
+                    # Tylko pelny plan i pelny terminarz (klucze dni wolnych zalezą
+                    # od terminarza): brakujacy tydzien albo awaryjny parser nie
+                    # moga seedowac ani emitowac.
+                    (
+                        "timetable",
+                        timetable is not None and "timetable" not in partial
+                        and schedule_all is not None and "schedule" not in partial,
+                    ),
                 ) if ok
             }
 
@@ -853,7 +963,6 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "teacher": grade["teacher"],
                     "semester": grade.get("semester"),
                     "type": grade.get("type", "numeric"),
-                    "is_recent": _is_recent(grade["date"]),
                 })
             # Correction links are resolved per subject (a "Poprawa oceny" only
             # ever refers to a grade of the same subject).
@@ -958,18 +1067,32 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_full_refresh = saved_at
         if self.data_store is not None:
             self.hass.async_create_task(
-                self.data_store.async_save(result, saved_at, seeded=self._seeded)
+                self.data_store.async_save(
+                    result, saved_at, seeded=self._seeded,
+                    absence_symbols=self._absence_symbols,
+                    schedule_months=self._schedule_months,
+                )
             )
 
-    def consume_pending_event(self, key: str) -> dict[str, Any] | None:
-        """Pop and return the latest payload for `key` (or None).
+    def _queue_event(self, key: str, payload: dict[str, Any]) -> None:
+        """Dolacz payload do kolejki zdarzenia `key` (limit `_MAX_PENDING_EVENTS`)."""
+        queue = self._pending_events.setdefault(key, [])
+        queue.append(payload)
+        if len(queue) > _MAX_PENDING_EVENTS:
+            dropped = len(queue) - _MAX_PENDING_EVENTS
+            del queue[:dropped]
+            _LOGGER.debug(
+                "Event queue %s over %d items — dropped %d oldest",
+                key, _MAX_PENDING_EVENTS, dropped,
+            )
 
-        Called by `LibrusEvent` entities in their listener — replaces the
-        v2.x `hass.bus.fire` mechanism. Single-slot per key: if multiple
-        events arrived in one refresh, only the most recent is delivered
-        (event entity already shows full state.last_event with timestamp).
+    def consume_pending_events(self, key: str) -> list[dict[str, Any]]:
+        """Odbierz i wyczysc kolejke zdarzen `key` (od najstarszego).
+
+        Wolane przez encje `LibrusEvent` w listenerze — kazdy element to jedno
+        zdarzenie, wiec kilka nowych elementow w cyklu daje tyle samo zdarzen.
         """
-        return self._pending_events.pop(key, None)
+        return self._pending_events.pop(key, [])
 
     def _enqueue_events(self, data: dict[str, Any], fetched_ok: set[str]) -> None:
         """Buffer payloads for newly observed items so event entities emit them.
@@ -981,20 +1104,29 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         zmianie schematu kluczy) tylko seeduje. Dziedziny spoza `fetched_ok`
         (pobranie nieudane, dane z cache) sa pomijane.
         """
+        # Konsumenci (encje zdarzen) odbieraja kolejki synchronicznie po kazdym
+        # odswiezeniu; to, co zostalo (wylaczona encja), jest nieaktualne.
+        self._pending_events.clear()
+        horizon = _horizon_months()
+        self._entering_months = horizon - self._schedule_months
         for domain in SEED_DOMAINS:
             if domain not in fetched_ok:
                 continue
             if domain not in self._seeded:
-                self._seed_domain(domain, data)
                 self._seeded.add(domain)
-                continue
-            getattr(self, f"_emit_{domain}")(data.get(domain))
+            else:
+                getattr(self, f"_emit_{domain}")(data.get(domain))
+            self._seed_domain(domain, data)
+        if "schedule" in fetched_ok:
+            self._schedule_months = horizon
 
     def _emit_messages(self, messages: list[dict] | None) -> None:
-        for msg in messages or []:
+        # Od najstarszej: limit kolejki odrzuca najstarsze, a ostatni element
+        # (last_event) to najnowsza wiadomosc.
+        for msg in reversed(messages or []):
             href = msg.get("href", "")
             if href and href not in self._seen_message_hrefs:
-                _add_lru(self._seen_message_hrefs, href)
+                _add_seen(self._seen_message_hrefs, href)
                 _LOGGER.debug("New message: %s", msg.get("title"))
                 payload: dict[str, Any] = {
                     "sender": msg.get("author", ""),
@@ -1004,7 +1136,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "has_attachment": msg.get("has_attachment", False),
                     "initial": False,
                 }
-                self._pending_events[EVENT_KEY_NEW_MESSAGE] = payload
+                self._queue_event(EVENT_KEY_NEW_MESSAGE, payload)
                 self.hass.bus.async_fire(EVENT_NOWA_WIADOMOSC, payload)
                 if (
                     self.config_entry is not None
@@ -1024,12 +1156,16 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
 
     def _emit_grades(self, grades: list[dict] | None) -> None:
-        for grade in grades or []:
-            grade_id = (grade["subject"], grade["date"], grade["grade"])
+        grades = grades or []
+        # Chronologicznie (data, przedmiot), zeby ostatni zakolejkowany byl najnowszy.
+        for grade_id, grade in sorted(
+            zip(_grade_keys(grades), grades),
+            key=lambda p: (p[1]["date"], p[1]["subject"]),
+        ):
             if grade_id not in self._seen_grade_ids:
-                _add_lru(self._seen_grade_ids, grade_id)
+                _add_seen(self._seen_grade_ids, grade_id)
                 _LOGGER.debug("New grade: %s %s", grade["subject"], grade["grade"])
-                self._pending_events[EVENT_KEY_NEW_GRADE] = {
+                self._queue_event(EVENT_KEY_NEW_GRADE, {
                     "subject": grade["subject"],
                     "grade": grade["grade"],
                     "value": grade.get("value"),
@@ -1040,91 +1176,128 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "date": grade["date"],
                     "category": grade["category"],
                     "description": grade.get("description", ""),
+                    "comment": grade.get("comment", ""),
                     "teacher": grade["teacher"],
-                }
+                })
 
     def _emit_upcoming_exams(self, upcoming_exams: list[dict] | None) -> None:
         for exam in upcoming_exams or []:
             exam_id = _schedule_key(exam)
             if exam_id not in self._seen_exam_ids:
-                _add_lru(self._seen_exam_ids, exam_id)
+                _add_seen(self._seen_exam_ids, exam_id)
+                if exam.get("date", "")[:7] in self._entering_months:
+                    continue  # miesiac dopiero wszedl w horyzont
                 _LOGGER.debug(
                     "New exam announcement: %s %s (%s)",
                     exam.get("subject"), exam.get("title"), exam.get("date"),
                 )
-                self._pending_events[EVENT_KEY_NEW_EXAM] = {
+                self._queue_event(EVENT_KEY_NEW_EXAM, {
                     "title": exam.get("title", ""),
                     "subject": exam.get("subject", ""),
                     "category": exam.get("category", ""),
                     "date": exam.get("date", ""),
                     "time": exam.get("hour", ""),
-                    "days_until": exam.get("days_until", 0),
-                }
+                    "days_until": days_until(exam.get("date")),
+                })
 
     def _emit_announcements(self, announcements: list[dict] | None) -> None:
-        for ann in announcements or []:
+        for ann in reversed(announcements or []):
             ann_key = (ann.get("date", ""), ann.get("title", ""))
             if ann_key not in self._seen_announcement_keys:
-                _add_lru(self._seen_announcement_keys, ann_key)
+                _add_seen(self._seen_announcement_keys, ann_key)
                 _LOGGER.debug("New announcement: %s", ann.get("title"))
-                self._pending_events[EVENT_KEY_NEW_ANNOUNCEMENT] = {
+                self._queue_event(EVENT_KEY_NEW_ANNOUNCEMENT, {
                     "title": ann.get("title", ""),
                     "author": ann.get("author", ""),
                     "date": ann.get("date", ""),
                     "description": ann.get("description", ""),
-                }
+                })
+
+    def _set_absence_symbol(self, key: str, symbol: str) -> None:
+        self._absence_symbols.pop(key, None)
+        self._absence_symbols[key] = symbol
+        while len(self._absence_symbols) > _MAX_ABSENCE_SYMBOLS:
+            self._absence_symbols.pop(next(iter(self._absence_symbols)))
 
     def _emit_attendance(self, attendance: list[dict] | None) -> None:
+        # Diagnostyka (debug, bez danych osobowych): czy usprawiedliwienie
+        # zachowuje ten sam klucz wpisu na prawdziwym koncie.
+        current = {_absence_key(a) for a in attendance or [] if _is_tracked_attendance(a)}
+        for gone in set(self._seen_absence_keys) - current:
+            _LOGGER.debug("Attendance key gone: %s", gone)
         for att in attendance or []:
-            if not (att.get("is_absence") or att.get("is_late")):
+            key = _absence_key(att)
+            symbol = att.get("symbol", "")
+            previous = self._absence_symbols.get(key)
+            tracked = _is_tracked_attendance(att)
+            if previous is not None and previous == symbol:
                 continue
-            abs_key = _absence_key(att)
-            if abs_key not in self._seen_absence_keys:
-                _add_lru(self._seen_absence_keys, abs_key)
-                _LOGGER.debug(
-                    "New absence: %s %s (%s)",
-                    att.get("date"), att.get("subject"), att.get("symbol"),
-                )
-                self._pending_events[EVENT_KEY_NEW_ABSENCE] = {
-                    "date": att.get("date", ""),
-                    "subject": att.get("subject", ""),
-                    "type": att.get("type", ""),
-                    "symbol": att.get("symbol", ""),
-                    "period": att.get("period"),
-                    "teacher": att.get("teacher", ""),
-                    "is_unjustified": bool(att.get("is_unjustified", False)),
-                    "is_late": bool(att.get("is_late", False)),
-                }
+            if previous is not None:
+                # Znany wpis zmienil symbol; emitujemy tylko, gdy nowy stan
+                # jest sledzony (nb/u/sp/zw), zmiana na `ob` jest cicha.
+                change = "justified" if (previous, symbol) == ("nb", "u") else "changed"
+            elif key in self._seen_absence_keys:
+                change, previous = "changed", None  # stan sprzed cache nieznany
+            else:
+                change = "new"
+            if tracked:
+                _add_seen(self._seen_absence_keys, key)
+            if tracked or previous is not None:
+                self._set_absence_symbol(key, symbol)
+            if not tracked or (change == "changed" and previous is None):
+                continue
+            _LOGGER.debug(
+                "Attendance key %s: %s (%s, %s -> %s)", change, key,
+                att.get("date"), previous, symbol,
+            )
+            self._queue_event(EVENT_KEY_NEW_ABSENCE, {
+                "date": att.get("date", ""),
+                "subject": att.get("subject", ""),
+                "type": att.get("type", ""),
+                "symbol": symbol,
+                "period": att.get("period"),
+                "teacher": att.get("teacher", ""),
+                "is_unjustified": bool(att.get("is_unjustified", False)),
+                "is_late": bool(att.get("is_late", False)),
+                "is_release": bool(att.get("is_release", False)),
+                "change": change,
+                "previous": previous,
+            })
 
     def _emit_homework(self, homework: list[dict] | None) -> None:
         for hw in homework or []:
             hw_key = _homework_key(hw)
             if hw_key not in self._seen_homework_keys:
-                _add_lru(self._seen_homework_keys, hw_key)
+                _add_seen(self._seen_homework_keys, hw_key)
                 _LOGGER.debug(
                     "New homework: %s %s (due %s)",
                     hw.get("subject"), hw.get("category"), hw.get("due_date"),
                 )
-                self._pending_events[EVENT_KEY_NEW_HOMEWORK] = {
+                self._queue_event(EVENT_KEY_NEW_HOMEWORK, {
                     "subject": hw.get("subject", ""),
                     "category": hw.get("category", ""),
                     "teacher": hw.get("teacher", ""),
                     "topic": hw.get("topic", ""),
                     "task_date": hw.get("task_date", ""),
                     "due_date": hw.get("due_date"),
-                    "days_until": hw.get("days_until"),
-                }
+                    "days_until": days_until(hw.get("due_date")),
+                })
 
     def _emit_schedule(self, schedule: list[dict] | None) -> None:
+        today_iso = _today().isoformat()
         for ev in schedule or []:
             ev_key = _schedule_key(ev)
             if ev_key not in self._seen_schedule_keys:
-                _add_lru(self._seen_schedule_keys, ev_key)
+                _add_seen(self._seen_schedule_keys, ev_key)
+                if ev.get("date", "") < today_iso:
+                    continue  # minione dni miesiaca to kontekst, nie nowosc
+                if ev.get("date", "")[:7] in self._entering_months:
+                    continue  # miesiac dopiero wszedl w horyzont: wpis nie jest nowy
                 _LOGGER.debug(
                     "New schedule entry: %s %s (%s)",
                     ev.get("date"), ev.get("title"), ev.get("event_type"),
                 )
-                self._pending_events[EVENT_KEY_NEW_SCHEDULE_EVENT] = {
+                self._queue_event(EVENT_KEY_NEW_SCHEDULE_EVENT, {
                     "title": ev.get("title", ""),
                     "subject": ev.get("subject", ""),
                     "category": ev.get("category", ""),
@@ -1135,8 +1308,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "time": ev.get("hour", ""),
                     "event_type": ev.get("event_type", "other"),
                     "is_exam": bool(ev.get("is_exam", False)),
-                    "days_until": ev.get("days_until", 0),
-                }
+                    "days_until": days_until(ev.get("date")),
+                })
 
     def _emit_notes(self, notes: list[dict] | None) -> None:
         # Lista jest od najnowszej; od najstarszej, zeby w buforze zostala
@@ -1144,12 +1317,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for note in reversed(notes or []):
             note_id = note.get("id")
             if note_id not in self._seen_note_ids:
-                _add_lru(self._seen_note_ids, note_id)
+                _add_seen(self._seen_note_ids, note_id)
                 _LOGGER.debug("New note: %s %s", note.get("date"), note.get("kind"))
-                self._pending_events[EVENT_KEY_NEW_NOTE] = {
+                self._queue_event(EVENT_KEY_NEW_NOTE, {
                     k: note.get(k)
                     for k in ("id", "date", "text", "kind", "category", "teacher")
-                }
+                })
 
     def _emit_behavior(self, behavior: dict | None) -> None:
         behavior = behavior or {}
@@ -1157,24 +1330,48 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for entry in reversed(behavior.get("entries") or []):
             key = _behavior_entry_key(entry)
             if key not in self._seen_behavior_keys:
-                _add_lru(self._seen_behavior_keys, key)
-                self._pending_events[EVENT_KEY_NEW_BEHAVIOR_ENTRY] = {
+                _add_seen(self._seen_behavior_keys, key)
+                self._queue_event(EVENT_KEY_NEW_BEHAVIOR_ENTRY, {
                     "type": "entry", **entry,
-                }
+                })
         for field in _BEHAVIOR_GRADE_FIELDS:
             grade = behavior.get(field)
             if grade and (key := _behavior_grade_key(field, grade)) not in self._seen_behavior_keys:
-                _add_lru(self._seen_behavior_keys, key)
-                self._pending_events[EVENT_KEY_NEW_BEHAVIOR_ENTRY] = {
+                _add_seen(self._seen_behavior_keys, key)
+                self._queue_event(EVENT_KEY_NEW_BEHAVIOR_ENTRY, {
                     "type": "grade", "field": field, "grade": grade,
-                }
+                })
+
+    def _emit_timetable(self, timetable: list[dict] | None) -> None:
+        today_iso = _today().isoformat()
+        for key, period in _timetable_changes(timetable).items():
+            if key in self._seen_timetable_keys:
+                continue
+            _add_seen(self._seen_timetable_keys, key)
+            if period.get("date", "") < today_iso:
+                continue  # minione dni planu to kontekst, nie nowosc
+            tag = lesson_tag(
+                period.get("info") or {},
+                struck=bool(period.get("struck")),
+                day_off=bool(period.get("day_off")),
+            )
+            kind = TAG_KINDS[tag[0]]
+            _LOGGER.debug("Timetable change: %s %s", key, kind)
+            day_off = kind == "day_off"
+            self._queue_event(EVENT_KEY_NEW_TIMETABLE_CHANGE, {
+                "date": period.get("date", ""),
+                "lesson_number": None if day_off else period.get("lesson_number"),
+                "subject": "" if day_off else period.get("subject", ""),
+                "time_from": period.get("time_from", ""),
+                "kind": kind,
+                "info": {} if day_off else dict(period.get("info") or {}),
+            })
 
     def _annotate_messages(self, messages: list[dict] | None) -> list[dict]:
         """Mark fresh messages and return the list (in-place tagged copy)."""
         result = []
         for msg in messages or []:
             href = msg.get("href", "")
-            msg["is_recent"] = _is_recent(msg.get("date", ""))
             msg["notification_dismissed"] = (
                 self.read_messages_store is not None
                 and bool(href)

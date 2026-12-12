@@ -339,6 +339,29 @@ automation:
             ({{ trigger.to_state.attributes.teacher }})
 ```
 
+### 🔁 Kilka zdarzeń w jednym odświeżeniu
+
+Gdy w jednym cyklu pojawi się kilka nowych ocen, nieobecności itd., encja `event.*` zmienia stan **raz na każdy element** (do 10 na klucz, starsze ponad limit są odrzucane z ostrzeżeniem w logu). Automatyzacja reagująca na stan uruchomi się więc kilka razy pod rząd — ustaw jej `mode: queued`, żeby żadne uruchomienie nie zostało pominięte:
+
+```yaml
+automation:
+  - alias: "Librus - nowa ocena"
+    mode: queued
+    max: 10
+    trigger:
+      - platform: state
+        entity_id: event.librus_imie_nazwisko_nowa_ocena
+    action: []
+```
+
+Każdy element ma inny stan encji (znacznik czasu, kolejne zdarzenia dzieli kilka ms), więc działają też wyzwalacze `to:`/`from:` i `not_from:`, a kolejność jest od najstarszego do najnowszego.
+
+Nowe zdarzenia:
+
+- `new_absence` ma dodatkowo `change` (`new` / `justified` / `changed`) i `previous` (poprzedni symbol, np. `nb`). Usprawiedliwienie nieobecności (`nb` → `u`) to to samo zdarzenie z `change: justified`; zwolnienie (`zw`) też je wywołuje.
+- `new_timetable_change` — zastępstwo, odwołanie lub przesunięcie lekcji (jedno zdarzenie na lekcję) albo dzień wolny (jedno na dzień). Atrybuty: `date`, `lesson_number`, `subject`, `time_from`, `kind` (`substitution` / `cancelled` / `lesson_shift` / `day_off`), `info`.
+- `new_grade` ma też `comment` (komentarz nauczyciela).
+
 > **Gdzie znaleźć nazwę telefonu?** HA → Settings → Devices & Services → Mobile App → nazwa urządzenia (np. `notify.mobile_app_samsung_galaxy_s24`)
 
 ## 🛠️ Rozwój
