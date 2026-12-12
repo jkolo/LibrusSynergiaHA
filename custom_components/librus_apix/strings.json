@@ -166,6 +166,10 @@
     }
   },
   "exceptions": {
+    "librus_parser_fallback": {
+      "title": "Librus schedule parser fell back to the library",
+      "description": "The integration's own schedule or timetable parser for {username} failed on several consecutive refreshes and `librus-apix` is being used instead. Shifted lessons may show as combined subjects and no schedule events are sent until it is fixed. This usually means Librus changed the page layout — check the issue tracker for a newer release of the integration."
+    },
     "auth_failed": {
       "message": "Authentication permanently failed — please re-enter password."
     },

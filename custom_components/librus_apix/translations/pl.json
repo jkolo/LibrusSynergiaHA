@@ -166,6 +166,10 @@
     }
   },
   "exceptions": {
+    "librus_parser_fallback": {
+      "title": "Parser planu/terminarza Librus działa awaryjnie",
+      "description": "Własny parser planu lekcji lub terminarza dla użytkownika {username} zawodzi przez kilka kolejnych odświeżeń, więc używana jest biblioteka `librus-apix`. Przesunięte lekcje mogą wyglądać jak sklejone przedmioty, a zdarzenia terminarza nie są wysyłane. Najczęstsza przyczyna to zmiana układu strony Librusa — sprawdź issue tracker integracji w poszukiwaniu nowszej wersji."
+    },
     "auth_failed": {
       "message": "Uwierzytelnianie nie powiodło się — wprowadź hasło ponownie."
     },

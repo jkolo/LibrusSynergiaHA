@@ -712,3 +712,52 @@ async def test_coordinator_marks_timetable_in_both_result_branches(hass, fake_cl
     fake_client.async_get_grades = AsyncMock(return_value=None)
     await coordinator.async_refresh()
     assert [l["day_off"] for l in coordinator.data["timetable"]] == [True, False]
+
+
+async def test_repair_issue_after_three_parser_fallback_cycles(
+    hass: HomeAssistant, fake_client, mock_config_entry
+):
+    """3 cykle z rzedu z parserem z biblioteki (plan/terminarz) = repair issue; czysty cykl go usuwa."""
+    from custom_components.librus_apix.coordinator import ISSUE_PARSER_FALLBACK
+
+    mock_config_entry.add_to_hass(hass)
+    coordinator = LibrusDataUpdateCoordinator(
+        hass, fake_client, config_entry=mock_config_entry
+    )
+    issue_id = coordinator._issue_id(ISSUE_PARSER_FALLBACK)
+    registry = ir.async_get(hass)
+
+    fake_client.take_fallback = MagicMock(return_value={"timetable"})
+    for _ in range(2):
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+    assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_key == ISSUE_PARSER_FALLBACK
+
+    fake_client.take_fallback = MagicMock(return_value=set())
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_fallback_streak_is_broken_by_a_clean_cycle(
+    hass: HomeAssistant, fake_client, mock_config_entry
+):
+    from custom_components.librus_apix.coordinator import ISSUE_PARSER_FALLBACK
+
+    mock_config_entry.add_to_hass(hass)
+    coordinator = LibrusDataUpdateCoordinator(
+        hass, fake_client, config_entry=mock_config_entry
+    )
+    for returned in ({"schedule"}, {"schedule"}, set(), {"schedule"}, {"schedule"}):
+        fake_client.take_fallback = MagicMock(return_value=returned)
+        await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert ir.async_get(hass).async_get_issue(
+        DOMAIN, coordinator._issue_id(ISSUE_PARSER_FALLBACK)
+    ) is None

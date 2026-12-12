@@ -1105,6 +1105,11 @@ class LibrusApiClient:
         partial, self._partial = self._partial, set()
         return partial
 
+    def take_fallback(self) -> set[str]:
+        """Sekcje pobrane parserem z biblioteki od ostatniego odbioru (czysci)."""
+        used, self._fallback_used = self._fallback_used, set()
+        return used
+
     def take_login_skipped(self) -> bool:
         """Czy od ostatniego odbioru jakis fetcher pominieto przez logowanie/przerwe."""
         skipped, self._login_skipped = self._login_skipped, False

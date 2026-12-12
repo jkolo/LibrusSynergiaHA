@@ -366,3 +366,11 @@ def test_struck_only_cell_keeps_its_own_tooltip_via_the_fallback_anchor():
     (lesson,) = _monday(cell)
     assert lesson.struck is True
     assert "przesunięcie" in lesson.info
+
+
+async def test_take_fallback_reports_and_clears(hass, client):
+    client._client.post.return_value.text = "<html>x</html>"
+    with patch("custom_components.librus_apix.get_timetable", return_value=[[]] * 7):
+        await client.async_get_timetable_events(weeks_ahead=1)
+    assert client.take_fallback() == {"timetable"}
+    assert client.take_fallback() == set()

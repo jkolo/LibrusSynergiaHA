@@ -82,6 +82,9 @@ _LIB_OUTDATED_THRESHOLD = 5
 # Repair issue identifiers (Gold rule `repair-issues`). Stable across refreshes
 # so HA can deduplicate and let the user dismiss them.
 ISSUE_LIB_OUTDATED = "librus_lib_outdated"
+# Wlasny parser planu/terminarza zawodzi, dziala awaryjnie biblioteka.
+ISSUE_PARSER_FALLBACK = "librus_parser_fallback"
+_PARSER_FALLBACK_THRESHOLD = 3
 ISSUE_AUTH_FAILED = "auth_failed"
 
 # Event entity keys (v3.0). Replace the legacy `hass.bus.fire` mechanism —
@@ -202,15 +205,21 @@ def _attach_topics(timetable: list[dict], topics: list[dict]) -> list[dict]:
     return result
 
 
-def _mark_days_off(timetable: list[dict], schedule: list[dict]) -> list[dict]:
+def _mark_days_off(
+    timetable: list[dict],
+    schedule: list[dict],
+    past_days_off: frozenset[str] | set[str] = frozenset(),
+) -> list[dict]:
     """Kopie lekcji planu z `day_off` (True/False) wg dni wolnych z terminarza.
 
     Dzien wolny ucznia to wpis terminarza z `is_day_off`; nieobecnosc
     nauczyciela (`teacher_absence`) nim nie jest. Flage ustawiamy na kazdej
     lekcji (takze False), zeby stara wartosc z cache nie przezyla usunietego
-    dnia wolnego.
+    dnia wolnego. Fetcher terminarza pomija przeszle wpisy, wiec dni wolne
+    minionych dni (np. poniedzialek biezacego tygodnia) przekazuje wolajacy
+    jako `past_days_off` (z poprzedniego planu).
     """
-    days_off = {
+    days_off = set(past_days_off) | {
         ev.get("date")
         for ev in schedule or []
         if ev.get("is_day_off") and ev.get("event_type") != "teacher_absence"
@@ -219,6 +228,15 @@ def _mark_days_off(timetable: list[dict], schedule: list[dict]) -> list[dict]:
         {**period, "day_off": period.get("date") in days_off}
         for period in timetable
     ]
+
+
+def _past_days_off(timetable: list[dict] | None) -> set[str]:
+    """Daty minionych dni oznaczonych `day_off` w poprzednim planie."""
+    today = date.today().isoformat()
+    return {
+        p["date"] for p in timetable or []
+        if p.get("day_off") and p.get("date") and p["date"] < today
+    }
 
 
 def _is_recent(date_str: str) -> bool:
@@ -299,6 +317,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # to escalate to a repair issue suggesting a librus-apix upgrade
         # (Librus likely changed HTML/CSS, breaking the parser).
         self._consecutive_total_failures: int = 0
+        self._consecutive_parser_fallbacks: int = 0
         # Pending events buffer — coordinator stuffs latest unconsumed payload
         # per event key here; event entities pop it in their listener and
         # call `_trigger_event`. Replaces v2.x `hass.bus.fire` mechanism.
@@ -336,6 +355,33 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             translation_placeholders={"username": self.client.username},
             learn_more_url="https://github.com/LukMaverick/LibrusSynergiaHA/issues",
         )
+
+    def _create_issue_parser_fallback(self) -> None:
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            self._issue_id(ISSUE_PARSER_FALLBACK),
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_PARSER_FALLBACK,
+            translation_placeholders={"username": self.client.username},
+            learn_more_url="https://github.com/LukMaverick/LibrusSynergiaHA/issues",
+        )
+
+    def _track_parser_fallback(
+        self, fallback: Any, schedule_ok: bool, timetable_ok: bool
+    ) -> None:
+        """Repair issue po 3 cyklach z rzedu, w ktorych plan/terminarz poszedl przez biblioteke."""
+        fallback = fallback if isinstance(fallback, (set, frozenset)) else set()
+        if fallback & {"schedule", "timetable"}:
+            self._consecutive_parser_fallbacks += 1
+            if self._consecutive_parser_fallbacks >= _PARSER_FALLBACK_THRESHOLD:
+                self._create_issue_parser_fallback()
+        elif schedule_ok and timetable_ok:
+            if self._consecutive_parser_fallbacks:
+                self._clear_issue(ISSUE_PARSER_FALLBACK)
+            self._consecutive_parser_fallbacks = 0
 
     def _create_issue_auth_failed(self) -> None:
         """Surface a repair issue mirroring the reauth flow for visibility."""
@@ -677,6 +723,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # udane w tym cyklu — nie wolno seedowac z niepelnych danych.
             partial = self.client.take_partial()
             partial = partial if isinstance(partial, (set, frozenset)) else set()
+            self._track_parser_fallback(
+                self.client.take_fallback(),
+                schedule_all is not None, timetable is not None,
+            )
             decided_semester = getattr(self.client, "grades_semester", None)
             if decided_semester in (1, 2):
                 current_semester = decided_semester
@@ -750,6 +800,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         schedule_all
                         if schedule_all is not None
                         else prev.get("schedule", []),
+                        _past_days_off(prev.get("timetable")),
                     ),
                     "attendance": (
                         attendance
@@ -843,6 +894,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "timetable": _mark_days_off(
                     _attach_topics(_keep(timetable, "timetable"), topics_list),
                     schedule_list,
+                    _past_days_off(prev_data.get("timetable")),
                 ),
                 "attendance": attendance_list,
                 "attendance_frequency": attendance_frequency,
