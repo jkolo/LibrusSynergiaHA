@@ -109,11 +109,29 @@ EVENT_KEYS = (
 )
 
 
+# Dziedziny zdarzen (klucze `coordinator.data`), kazda z wlasnym seen-setem
+# i wlasnym stanem "zapamietana" w `_seeded`.
+SEED_DOMAINS = (
+    "messages", "grades", "upcoming_exams", "schedule", "announcements",
+    "attendance", "homework", "notes", "behavior",
+)
+
+
 def _homework_key(hw: dict) -> tuple:
     """Identity of a homework item for new-item detection."""
     return (
         hw.get("subject", ""), hw.get("due_date_raw", ""),
         hw.get("category", ""), hw.get("lesson", ""),
+    )
+
+
+def _absence_key(att: dict) -> tuple:
+    """Identity of an absence/lateness entry."""
+    return (
+        att.get("date", ""),
+        att.get("subject", ""),
+        att.get("period"),
+        att.get("symbol", ""),
     )
 
 
@@ -233,6 +251,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._seen_schedule_keys: OrderedDict[tuple, None] = OrderedDict()
         self._seen_note_ids: OrderedDict[Any, None] = OrderedDict()
         self._seen_behavior_keys: OrderedDict[tuple, None] = OrderedDict()
+        # Dziedziny juz raz poprawnie pobrane i zapamietane (trwale w cache);
+        # dopiero potem emituja zdarzenia. `_first_run` tylko pomija jitter.
+        self._seeded: set[str] = set()
         self._first_run: bool = True
         # Tracks consecutive ticks where every endpoint returned None — used
         # to escalate to a repair issue suggesting a librus-apix upgrade
@@ -292,50 +313,54 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _clear_issue(self, kind: str) -> None:
         ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(kind))
 
-    def _seed_seen_sets_from_data(self, data: dict[str, Any]) -> None:
-        """Seed seen-sets from coordinator data bez emitowania bus events.
-
-        Wywoływana przy _first_run (przed bus events) i przy cache-first startup
-        z __init__.py, by kolejny refresh poprawnie wykrył tylko nowe elementy.
-        """
-        for msg in data.get("messages", []) or []:
-            href = msg.get("href", "")
-            _add_lru(self._seen_message_hrefs, href)
-        for grade in data.get("grades", []) or []:
-            _add_lru(
-                self._seen_grade_ids,
-                (grade["subject"], grade["date"], grade["grade"]),
-            )
-        for exam in data.get("upcoming_exams", []) or []:
-            _add_lru(
-                self._seen_exam_ids,
-                (exam["date"], exam["subject"], exam["title"]),
-            )
-        for ann in data.get("announcements", []) or []:
-            _add_lru(
-                self._seen_announcement_keys,
-                (ann.get("date", ""), ann.get("title", "")),
-            )
-        for att in data.get("attendance", []) or []:
-            if att.get("is_absence") or att.get("is_late"):
+    def _seed_domain(self, domain: str, data: dict[str, Any]) -> None:
+        """Zapamietaj elementy dziedziny `domain` z `data` bez emitowania zdarzen."""
+        if domain == "messages":
+            for msg in data.get("messages", []) or []:
+                _add_lru(self._seen_message_hrefs, msg.get("href", ""))
+        elif domain == "grades":
+            for grade in data.get("grades", []) or []:
                 _add_lru(
-                    self._seen_absence_keys,
-                    (
-                        att.get("date", ""),
-                        att.get("subject", ""),
-                        att.get("period"),
-                        att.get("symbol", ""),
-                    ),
+                    self._seen_grade_ids,
+                    (grade["subject"], grade["date"], grade["grade"]),
                 )
+        elif domain == "upcoming_exams":
+            for exam in data.get("upcoming_exams", []) or []:
+                _add_lru(
+                    self._seen_exam_ids,
+                    (exam["date"], exam["subject"], exam["title"]),
+                )
+        elif domain == "announcements":
+            for ann in data.get("announcements", []) or []:
+                _add_lru(
+                    self._seen_announcement_keys,
+                    (ann.get("date", ""), ann.get("title", "")),
+                )
+        elif domain == "attendance":
+            for att in data.get("attendance", []) or []:
+                if att.get("is_absence") or att.get("is_late"):
+                    _add_lru(self._seen_absence_keys, _absence_key(att))
+        elif domain == "homework":
+            for hw in data.get("homework", []) or []:
+                _add_lru(self._seen_homework_keys, _homework_key(hw))
+        elif domain == "schedule":
+            for ev in data.get("schedule", []) or []:
+                _add_lru(self._seen_schedule_keys, _schedule_key(ev))
+        elif domain == "notes":
+            for note in data.get("notes", []) or []:
+                _add_lru(self._seen_note_ids, note.get("id"))
+        elif domain == "behavior":
+            for key in _behavior_keys(data.get("behavior")):
+                _add_lru(self._seen_behavior_keys, key)
 
-        for hw in data.get("homework", []) or []:
-            _add_lru(self._seen_homework_keys, _homework_key(hw))
-        for ev in data.get("schedule", []) or []:
-            _add_lru(self._seen_schedule_keys, _schedule_key(ev))
-        for note in data.get("notes", []) or []:
-            _add_lru(self._seen_note_ids, note.get("id"))
-        for key in _behavior_keys(data.get("behavior")):
-            _add_lru(self._seen_behavior_keys, key)
+    def _seed_seen_sets_from_data(self, data: dict[str, Any]) -> None:
+        """Seed seen-sets z danych (np. cache po starcie) bez zdarzen.
+
+        Nie zmienia `_seeded` — to jest osobny, trwaly stan "dziedzina byla
+        juz raz poprawnie pobrana", wczytywany razem z cache.
+        """
+        for domain in SEED_DOMAINS:
+            self._seed_domain(domain, data)
 
     # ---------- Options helpers (PR 6) ----------
 
@@ -718,29 +743,23 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "current_semester": current_semester,
             }
 
-            # First refresh: seed seen-sets and fire bus events with initial=True
-            # (IMAP-style — lets automations distinguish startup flood from
-            # genuinely new messages). Do NOT enqueue to _pending_events.
-            if self._first_run:
-                self._first_run = False
-                self._seed_seen_sets_from_data(result)
-                for msg in annotated_messages:
-                    if href := msg.get("href", ""):
-                        self.hass.bus.async_fire(EVENT_NOWA_WIADOMOSC, {
-                            "sender": msg.get("author", ""),
-                            "title": msg.get("title", ""),
-                            "date": msg.get("date", ""),
-                            "href": href,
-                            "has_attachment": msg.get("has_attachment", False),
-                            "initial": True,
-                        })
-            else:
-                self._enqueue_events(
-                    annotated_messages, grades, exams_list,
-                    announcements_list, attendance_list,
-                    homework_list, schedule_list, notes_list,
-                    behavior_data,
-                )
+            # Dziedziny z udanym pobraniem (None = awaria, dane z cache). Pierwsze
+            # udane pobranie dziedziny tylko ja zapamietuje (patrz _enqueue_events).
+            fetched_ok = {
+                domain for domain, ok in (
+                    ("messages", messages is not None),
+                    ("grades", True),  # galaz "oceny None" wyszla wyzej
+                    ("upcoming_exams", schedule_all is not None),
+                    ("schedule", schedule_all is not None),
+                    ("announcements", announcements is not None),
+                    ("attendance", attendance is not None),
+                    ("homework", homework is not None),
+                    ("notes", notes is not None),
+                    ("behavior", behavior is not None),
+                ) if ok
+            }
+            self._enqueue_events(result, fetched_ok)
+            self._first_run = False
 
             if self.read_messages_store is not None:
                 active_hrefs = {m.get("href") for m in annotated_messages if m.get("href")}
@@ -753,7 +772,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_full_refresh = dt_util.utcnow()
             if self.data_store is not None:
                 self.hass.async_create_task(
-                    self.data_store.async_save(result, self._last_full_refresh)
+                    self.data_store.async_save(
+                        result, self._last_full_refresh, seeded=self._seeded
+                    )
                 )
             return result
 
@@ -792,25 +813,27 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         return self._pending_events.pop(key, None)
 
-    def _enqueue_events(
-        self,
-        messages: list[dict],
-        grades: list[dict],
-        upcoming_exams: list[dict],
-        announcements: list[dict],
-        attendance: list[dict],
-        homework: list[dict],
-        schedule: list[dict],
-        notes: list[dict] | None = None,
-        behavior: dict | None = None,
-    ) -> None:
+    def _enqueue_events(self, data: dict[str, Any], fetched_ok: set[str]) -> None:
         """Buffer payloads for newly observed items so event entities emit them.
 
-        Mark-and-skip via per-domain LRU `_seen_*` sets — same logic as
-        legacy `_fire_events`, but writes to `_pending_events` instead of
-        `hass.bus`. Event entities pop the payload in their listener.
+        Mark-and-skip via per-domain LRU `_seen_*` sets. Dziedzina emituje
+        zdarzenia dopiero po tym, jak raz zostala poprawnie pobrana i
+        zapamietana (`_seeded`, trwale w cache) — pierwsze udane pobranie
+        dziedziny (takze po nieudanym pierwszym cyklu, po restarcie albo po
+        zmianie schematu kluczy) tylko seeduje. Dziedziny spoza `fetched_ok`
+        (pobranie nieudane, dane z cache) sa pomijane.
         """
-        for msg in messages:
+        for domain in SEED_DOMAINS:
+            if domain not in fetched_ok:
+                continue
+            if domain not in self._seeded:
+                self._seed_domain(domain, data)
+                self._seeded.add(domain)
+                continue
+            getattr(self, f"_emit_{domain}")(data.get(domain))
+
+    def _emit_messages(self, messages: list[dict] | None) -> None:
+        for msg in messages or []:
             href = msg.get("href", "")
             if href and href not in self._seen_message_hrefs:
                 _add_lru(self._seen_message_hrefs, href)
@@ -842,7 +865,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         notification_id=notification_id,
                     )
 
-        for grade in grades:
+    def _emit_grades(self, grades: list[dict] | None) -> None:
+        for grade in grades or []:
             grade_id = (grade["subject"], grade["date"], grade["grade"])
             if grade_id not in self._seen_grade_ids:
                 _add_lru(self._seen_grade_ids, grade_id)
@@ -858,7 +882,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "teacher": grade["teacher"],
                 }
 
-        for exam in upcoming_exams:
+    def _emit_upcoming_exams(self, upcoming_exams: list[dict] | None) -> None:
+        for exam in upcoming_exams or []:
             exam_id = (exam["date"], exam["subject"], exam["title"])
             if exam_id not in self._seen_exam_ids:
                 _add_lru(self._seen_exam_ids, exam_id)
@@ -875,7 +900,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "days_until": exam.get("days_until", 0),
                 }
 
-        for ann in announcements:
+    def _emit_announcements(self, announcements: list[dict] | None) -> None:
+        for ann in announcements or []:
             ann_key = (ann.get("date", ""), ann.get("title", ""))
             if ann_key not in self._seen_announcement_keys:
                 _add_lru(self._seen_announcement_keys, ann_key)
@@ -887,15 +913,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "description": ann.get("description", ""),
                 }
 
-        for att in attendance:
+    def _emit_attendance(self, attendance: list[dict] | None) -> None:
+        for att in attendance or []:
             if not (att.get("is_absence") or att.get("is_late")):
                 continue
-            abs_key = (
-                att.get("date", ""),
-                att.get("subject", ""),
-                att.get("period"),
-                att.get("symbol", ""),
-            )
+            abs_key = _absence_key(att)
             if abs_key not in self._seen_absence_keys:
                 _add_lru(self._seen_absence_keys, abs_key)
                 _LOGGER.debug(
@@ -913,14 +935,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "is_late": bool(att.get("is_late", False)),
                 }
 
-        # Cache sprzed v4.0 nie ma klucza "homework" — seen-set jest pusty,
-        # wiec pierwsza lista tylko seeduje (bez eventow), jak przy _first_run.
-        if "homework" not in (self.data or {}):
-            for hw in homework:
-                _add_lru(self._seen_homework_keys, _homework_key(hw))
-            homework = []
-
-        for hw in homework:
+    def _emit_homework(self, homework: list[dict] | None) -> None:
+        for hw in homework or []:
             hw_key = _homework_key(hw)
             if hw_key not in self._seen_homework_keys:
                 _add_lru(self._seen_homework_keys, hw_key)
@@ -938,7 +954,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "days_until": hw.get("days_until"),
                 }
 
-        for ev in schedule:
+    def _emit_schedule(self, schedule: list[dict] | None) -> None:
+        for ev in schedule or []:
             ev_key = _schedule_key(ev)
             if ev_key not in self._seen_schedule_keys:
                 _add_lru(self._seen_schedule_keys, ev_key)
@@ -960,16 +977,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "days_until": ev.get("days_until", 0),
                 }
 
-        # Cache sprzed uwag nie ma klucza "notes" — tylko seedujemy.
-        notes = notes or []
-        if "notes" not in (self.data or {}):
-            for note in notes:
-                _add_lru(self._seen_note_ids, note.get("id"))
-            notes = []
-
+    def _emit_notes(self, notes: list[dict] | None) -> None:
         # Lista jest od najnowszej; od najstarszej, zeby w buforze zostala
         # najnowsza nowa uwaga.
-        for note in reversed(notes):
+        for note in reversed(notes or []):
             note_id = note.get("id")
             if note_id not in self._seen_note_ids:
                 _add_lru(self._seen_note_ids, note_id)
@@ -979,13 +990,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     for k in ("id", "date", "text", "kind", "category", "teacher")
                 }
 
-        # Cache sprzed zachowania nie ma klucza "behavior" — tylko seedujemy.
+    def _emit_behavior(self, behavior: dict | None) -> None:
         behavior = behavior or {}
-        if "behavior" not in (self.data or {}):
-            for key in _behavior_keys(behavior):
-                _add_lru(self._seen_behavior_keys, key)
-            behavior = {}
-
         # Wpisy od najnowszego; od najstarszego, zeby w buforze zostal najnowszy.
         for entry in reversed(behavior.get("entries") or []):
             key = _behavior_entry_key(entry)

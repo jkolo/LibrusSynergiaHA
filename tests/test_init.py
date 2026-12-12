@@ -11,7 +11,7 @@ from homeassistant.util import dt as dt_util
 from librus_apix.student_information import StudentInformation
 
 from custom_components.librus_apix.const import DOMAIN
-from custom_components.librus_apix._data_store import LibrusDataStore
+from custom_components.librus_apix._data_store import LibrusCache, LibrusDataStore
 
 
 async def test_domain_setup_registers_frontend_cards(hass: HomeAssistant) -> None:
@@ -136,7 +136,12 @@ async def test_setup_uses_cache_skips_first_refresh(
         autospec=True,
     ) as store_cls:
         store_instance = store_cls.return_value
-        store_instance.async_load = AsyncMock(return_value=(cached_data, saved_at))
+        store_instance.async_load = AsyncMock(
+            return_value=LibrusCache(
+                data=cached_data, saved_at=saved_at,
+                seeded=frozenset({"grades"}), version_changed=False,
+            )
+        )
         store_instance.async_save = AsyncMock()
 
         mock_config_entry.add_to_hass(hass)
@@ -150,6 +155,7 @@ async def test_setup_uses_cache_skips_first_refresh(
     assert coordinator.data is cached_data
     # _first_run powinno być False (seed already done from cache)
     assert coordinator._first_run is False
+    assert coordinator._seeded == {"grades"}
 
 
 async def test_setup_removes_obsolete_zapowiedzi_sensor(

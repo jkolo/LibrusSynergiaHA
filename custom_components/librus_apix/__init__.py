@@ -25,6 +25,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
+from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 from librus_apix import urls as librus_urls
 from librus_apix.announcements import get_announcements
@@ -1964,13 +1965,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: LibrusConfigEntry) -> bo
     await read_store.async_load()
     coordinator.read_messages_store = read_store
 
-    data_store = LibrusDataStore(hass, entry.entry_id)
+    try:
+        integration = await async_get_integration(hass, DOMAIN)
+        integration_version = str(integration.version)
+    except Exception:  # noqa: BLE001 — wersja tylko do wykrycia aktualizacji
+        integration_version = ""
+    data_store = LibrusDataStore(hass, entry.entry_id, integration_version)
     coordinator.data_store = data_store
     cached = await data_store.async_load()
 
     if cached is not None:
-        coordinator.data, saved_at = cached
+        coordinator.data, saved_at = cached.data, cached.saved_at
         coordinator._seed_seen_sets_from_data(coordinator.data)
+        coordinator._seeded = set(cached.seeded)
         coordinator._first_run = False
         _LOGGER.debug(
             "Loaded coordinator data from cache (saved %s), skipping first_refresh",
@@ -1980,8 +1987,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: LibrusConfigEntry) -> bo
         # by nie pokazywać nieaktualnych danych dłużej niż jeden cykl.
         base_min = entry.options.get(OPT_BASE_MINUTES, DEFAULT_BASE_MINUTES)
         cache_age = dt_util.utcnow() - saved_at
-        if cache_age.total_seconds() > base_min * 60:
-            _LOGGER.debug("Cache stale (age=%s), scheduling fast refresh in 60s", cache_age)
+        if cached.version_changed or cache_age.total_seconds() > base_min * 60:
+            # Po aktualizacji integracji dane odswiezamy od razu — cache moze
+            # miec stary ksztalt, a pierwsze pobranie dziedzin tylko je zapamieta.
+            _LOGGER.debug(
+                "Cache stale or integration updated (age=%s), refresh in 60s", cache_age
+            )
             coordinator._unsub_next = async_call_later(
                 hass, 60, coordinator._scheduled_refresh
             )

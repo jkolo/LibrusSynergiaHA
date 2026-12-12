@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
@@ -11,10 +12,24 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .const import SEEN_SCHEMA
+
 _LOGGER = logging.getLogger(__name__)
 
 STORAGE_VERSION = 1
 _KEY_FORMAT = "librus_apix.{entry_id}.data_cache"
+
+
+@dataclasses.dataclass(frozen=True)
+class LibrusCache:
+    """Wynik `LibrusDataStore.async_load`."""
+
+    data: dict[str, Any]
+    saved_at: datetime
+    # Dziedziny juz raz zapamietane (puste, gdy schemat kluczy sie zmienil).
+    seeded: frozenset[str]
+    # Cache zapisala inna wersja integracji — warto odswiezyc dane szybko.
+    version_changed: bool
 
 
 class LibrusDataStore:
@@ -25,19 +40,27 @@ class LibrusDataStore:
     startuje z nim bez połączenia z Librusem.
     """
 
-    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+    def __init__(
+        self, hass: HomeAssistant, entry_id: str, integration_version: str = ""
+    ) -> None:
+        self._integration_version = integration_version
         self._store: Store = Store(
             hass,
             STORAGE_VERSION,
             _KEY_FORMAT.format(entry_id=entry_id),
         )
 
-    async def async_load(self) -> tuple[dict[str, Any], datetime] | None:
+    async def async_load(self) -> LibrusCache | None:
         """Wczytaj cache.
 
-        Zwraca (coordinator_data, saved_at) lub None gdy brak/uszkodzony cache.
+        Zwraca `LibrusCache` lub None gdy brak/uszkodzony cache. Inny
+        `_seen_schema` zostawia dane (szybki start), ale zeruje `seeded`.
         """
-        raw = await self._store.async_load()
+        try:
+            raw = await self._store.async_load()
+        except Exception:  # noqa: BLE001 — uszkodzony plik nie moze blokowac setupu
+            _LOGGER.warning("Librus data cache unreadable — ignoring, will re-fetch")
+            return None
         if not raw:  # None lub {} (wyczyszczony przez async_clear)
             return None
         try:
@@ -46,16 +69,37 @@ class LibrusDataStore:
             if saved_at is None:
                 return None
             data = self._from_json_safe(raw.get("data") or {})
-            return data, saved_at
+            seeded = (
+                frozenset(raw.get("_seeded") or [])
+                if raw.get("_seen_schema") == SEEN_SCHEMA
+                else frozenset()
+            )
+            return LibrusCache(
+                data=data,
+                saved_at=saved_at,
+                seeded=seeded,
+                version_changed=(
+                    raw.get("_integration_version") != self._integration_version
+                ),
+            )
         except Exception:  # noqa: BLE001
             _LOGGER.warning("Librus data cache corrupted — ignoring, will re-fetch")
             return None
 
-    async def async_save(self, data: dict[str, Any], timestamp: datetime) -> None:
-        """Zapisz coordinator.data i timestamp do storage."""
+    async def async_save(
+        self,
+        data: dict[str, Any],
+        timestamp: datetime,
+        *,
+        seeded: Iterable[str] = (),
+    ) -> None:
+        """Zapisz coordinator.data, timestamp i stan zapamietanych dziedzin."""
         try:
             await self._store.async_save({
                 "_saved_at": timestamp.isoformat(),
+                "_seen_schema": SEEN_SCHEMA,
+                "_integration_version": self._integration_version,
+                "_seeded": sorted(seeded),
                 "data": self._to_json_safe(data),
             })
         except (TypeError, ValueError) as err:

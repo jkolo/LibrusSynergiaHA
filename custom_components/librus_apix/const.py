@@ -10,6 +10,12 @@ DEFAULT_NAME = "Librus"
 # Update intervals
 SCAN_INTERVAL = timedelta(hours=2)
 
+# Wersja schematu kluczy rozpoznawania nowych elementow (`_seen_*` w
+# koordynatorze). Podbijaj, gdy zmieniasz ksztalt kluczy — cache zostaje, ale
+# kazda dziedzina zostanie od nowa tylko zapamietana (bez zdarzen). Nie myl z
+# STORAGE_VERSION w _data_store.py (format pliku, jego zmiana kasuje cache).
+SEEN_SCHEMA = 1
+
 # Default values
 DEFAULT_MESSAGES_COUNT = 10
 

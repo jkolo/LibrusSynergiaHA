@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timezone
+from unittest.mock import patch
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -60,7 +61,7 @@ async def test_save_and_load_roundtrip(hass: HomeAssistant, sample_data) -> None
     result = await store.async_load()
 
     assert result is not None
-    data, saved_at = result
+    data, saved_at = result.data, result.saved_at
 
     # Timestamp zwrócony zgodnie z zapisanym
     assert saved_at.replace(tzinfo=timezone.utc) == ts.replace(tzinfo=timezone.utc) or abs(
@@ -103,7 +104,7 @@ async def test_student_info_none_survives_roundtrip(hass: HomeAssistant) -> None
     result = await store.async_load()
 
     assert result is not None
-    loaded_data, _ = result
+    loaded_data = result.data
     assert loaded_data["student_info"] is None
     assert loaded_data["current_semester"] == 2
 
@@ -120,7 +121,7 @@ async def test_lucky_number_string_preserved(hass: HomeAssistant) -> None:
 
     result = await store.async_load()
     assert result is not None
-    loaded_si = result[0]["student_info"]
+    loaded_si = result.data["student_info"]
     assert isinstance(loaded_si, StudentInformation)
     assert loaded_si.lucky_number == "?"
 
@@ -133,3 +134,61 @@ async def test_async_clear_removes_cache(hass: HomeAssistant, sample_data) -> No
 
     await store.async_clear()
     assert await store.async_load() is None
+
+
+async def test_seeded_and_version_roundtrip(hass: HomeAssistant, sample_data) -> None:
+    store = LibrusDataStore(hass, "entry_abc", "4.1.0")
+    await store.async_save(sample_data, dt_util.utcnow(), seeded={"grades", "messages"})
+
+    result = await store.async_load()
+
+    assert result.seeded == frozenset({"grades", "messages"})
+    assert result.version_changed is False
+
+
+async def test_other_version_flags_version_changed(hass: HomeAssistant, sample_data) -> None:
+    await LibrusDataStore(hass, "entry_abc", "4.0.0").async_save(
+        sample_data, dt_util.utcnow(), seeded={"grades"}
+    )
+
+    result = await LibrusDataStore(hass, "entry_abc", "4.1.0").async_load()
+
+    assert result.version_changed is True
+    assert result.seeded == frozenset({"grades"})  # ten sam schemat — seeded zostaje
+    assert result.data["grades"] == sample_data["grades"]
+
+
+async def test_other_seen_schema_keeps_data_but_drops_seeded(
+    hass: HomeAssistant, sample_data
+) -> None:
+    store = LibrusDataStore(hass, "entry_abc", "4.1.0")
+    await store.async_save(sample_data, dt_util.utcnow(), seeded={"grades"})
+    raw = await store._store.async_load()
+    raw["_seen_schema"] = 0
+    await store._store.async_save(raw)
+
+    result = await store.async_load()
+
+    assert result is not None
+    assert result.data["grades"] == sample_data["grades"]
+    assert result.seeded == frozenset()
+
+
+async def test_cache_without_schema_marker_drops_seeded(hass: HomeAssistant) -> None:
+    """Cache sprzed tej zmiany nie ma _seen_schema — dziedziny seedujemy od nowa."""
+    store = LibrusDataStore(hass, "entry_abc", "4.1.0")
+    await store._store.async_save({
+        "_saved_at": dt_util.utcnow().isoformat(),
+        "data": {"grades": [], "current_semester": 1},
+    })
+
+    result = await store.async_load()
+
+    assert result.seeded == frozenset()
+    assert result.version_changed is True
+
+
+async def test_load_survives_storage_exception(hass: HomeAssistant) -> None:
+    store = LibrusDataStore(hass, "entry_abc")
+    with patch.object(store._store, "async_load", side_effect=ValueError("bad json")):
+        assert await store.async_load() is None
