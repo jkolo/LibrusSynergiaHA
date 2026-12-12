@@ -147,6 +147,7 @@ def coord_client(mock_student_info):
     client.async_get_student_information = AsyncMock(return_value=mock_student_info)
     client.async_get_grades = AsyncMock(return_value=[])
     client.async_get_behavior = AsyncMock(return_value=_behavior())
+    client.async_get_librus_averages = AsyncMock(return_value={})
     client.async_get_completed_lessons = AsyncMock(return_value=[])
     client.async_get_messages = AsyncMock(return_value=[])
     client.async_get_schedule_events = AsyncMock(return_value=[])

@@ -372,6 +372,31 @@ def _tooltip_counts_and_weight(desc: str) -> tuple[bool | None, int | None]:
     return counts, weight
 
 
+def _librus_averages(avg_grades: Any) -> dict[str, dict[str, float | None]]:
+    """Srednie przedmiotow z kolumn srednich Librusa: `{przedmiot: {"1"|"2"|"0": srednia}}`.
+
+    `avg_grades` to slownik przedmiot -> lista `Gpa` z `get_grades` (okres 1,
+    2 i 0 = roczna). Klucze okresow sa tekstowe, zeby ksztalt danych byl ten
+    sam przed i po zapisie do cache (JSON). Gdy szkola nie pokazuje srednich,
+    Librus ma tam "-" albo 0,00 — wtedy `None` (czujniki licza srednia same).
+    """
+    result: dict[str, dict[str, float | None]] = {}
+    for subject, entries in (avg_grades or {}).items():
+        periods: dict[str, float | None] = {}
+        for gpa in entries or []:
+            try:
+                value = float(str(getattr(gpa, "gpa", "")).replace(",", ".").strip())
+            except (TypeError, ValueError):
+                value = None
+            if value is not None and not 1.0 <= value <= 6.0:
+                value = None
+            periods[str(getattr(gpa, "semester", ""))] = (
+                round(value, 2) if value is not None else None
+            )
+        result[_norm_subject(subject)] = periods
+    return result
+
+
 _POINT_MAX_RE = re.compile(r"\(\s*\d+\s*-\s*(\d+)\s*\)\s*$")
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
@@ -912,6 +937,8 @@ class LibrusApiClient:
         self._grades_module_missing = False
         # Zachowanie z ostatniego pobrania strony ocen (async_get_behavior).
         self._behavior: dict[str, Any] | None = None
+        # Srednie Librusa z tego samego pobrania (async_get_librus_averages).
+        self._librus_avg: dict[str, dict[str, float | None]] | None = None
         # Szkola bez uwag w gateway API — ostrzegaj raz, potem debug.
         self._notes_warned = False
         self._attendance_warned = False
@@ -1187,11 +1214,23 @@ class LibrusApiClient:
         behavior, self._behavior = self._behavior, None
         return behavior
 
+    async def async_get_librus_averages(
+        self,
+    ) -> dict[str, dict[str, float | None]] | None:
+        """Srednie Librusa z ostatniego pobrania ocen (odbior czysci bufor).
+
+        `{}` — strona ocen bez srednich; None — oceny sie nie pobraly
+        (koordynator zostawia wtedy cache).
+        """
+        averages, self._librus_avg = self._librus_avg, None
+        return averages
+
     async def async_get_grades(self) -> list[dict[str, Any]] | None:
         """Get grades from Librus."""
         current_sem = _current_semester()
         _LOGGER.debug("Filtrowanie ocen dla semestru %d", current_sem)
         self._behavior = None
+        self._librus_avg = None
 
         def _work(client: Client) -> list[dict[str, Any]]:
             # Zachowanie jest na tej samej stronie co oceny — zapamietaj HTML
@@ -1207,7 +1246,7 @@ class LibrusApiClient:
 
             client.post = _post
             try:
-                numeric_grades, _avg, descriptive_grades = get_grades(client, "all")
+                numeric_grades, avg_grades, descriptive_grades = get_grades(client, "all")
             except TokenError:
                 # "Brak dostępu" przy ocenach: librus-apix zglasza to jako
                 # TokenError, tak jak wygasly token. Konto bez modulu ocen
@@ -1226,11 +1265,17 @@ class LibrusApiClient:
                     )
                     self._grades_module_missing = True
                 self._behavior = {}
+                self._librus_avg = {}
                 return []
             finally:
                 client.post = orig_post
             self._grades_module_missing = False
             self._behavior = (_parse_behavior(pages[-1]) if pages else None) or {}
+            try:
+                self._librus_avg = _librus_averages(avg_grades)
+            except Exception:  # noqa: BLE001 — srednie Librusa sa opcjonalne
+                _LOGGER.debug("Nie udało się odczytać średnich z Librusa", exc_info=True)
+                self._librus_avg = {}
             # Oceny punktowe sa na tej samej stronie — bez drugiego zapytania.
             try:
                 point_grades = _parse_point_grades(pages[-1]) if pages else []

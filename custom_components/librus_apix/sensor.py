@@ -627,6 +627,20 @@ def _attrs_latest_announcement(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _librus_average(data: dict[str, Any], subject: str) -> float | None:
+    """Srednia przedmiotu wyliczona przez Librus dla biezacego semestru.
+
+    None, gdy szkola nie pokazuje srednich (albo to stary cache bez klucza).
+    Klucze okresow bywaja tekstowe (po zapisie do JSON) lub liczbowe.
+    """
+    periods = (data.get("librus_averages") or {}).get(subject) or {}
+    semester = data.get("current_semester")
+    if semester is None:
+        return None
+    value = periods.get(str(semester), periods.get(semester))
+    return value if isinstance(value, (int, float)) else None
+
+
 # Dlugosc opisu slownego oceny w atrybutach (limit recordera 16 KB).
 _DESCRIPTION_TEXT_LIMIT = 200
 
@@ -947,6 +961,7 @@ class LibrusSubjectGradesSensor(LibrusBaseEntity, SensorEntity):
             "grade_details": _grade_details_view(grades),
             "average": average,
             "average_percent": _grade_average_percent(grades),
+            "librus_average": _librus_average(self._data(), self._subject),
             "latest_grade": latest,
             "has_new_grades": any(g["is_recent"] for g in grades),
         }
@@ -985,6 +1000,7 @@ class LibrusSubjectAverageSensor(LibrusBaseEntity, SensorEntity):
             "grade_list": ", ".join(g["grade"] for g in grades),
             "grade_count": len(grades),
             "average_percent": _grade_average_percent(grades),
+            "librus_average": _librus_average(self._data(), self._subject),
         }
 
 

@@ -557,6 +557,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 behavior if behavior is not None
                 else (self.data or {}).get("behavior", {})
             )
+            # Srednie Librusa z tego samego pobrania — jak zachowanie.
+            librus_averages = await self.client.async_get_librus_averages()
+            librus_averages_data = (
+                librus_averages if librus_averages is not None
+                else (self.data or {}).get("librus_averages", {})
+            )
             messages = results["messages"]
             schedule_all = results["schedule"]
             upcoming_exams = (
@@ -701,6 +707,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "homework": homework_list,
                     "notes": notes_list,
                     "behavior": behavior_data,
+                    "librus_averages": librus_averages_data,
                     "lesson_topics": topics_list,
                     "current_semester": current_semester,
                 }
@@ -784,6 +791,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "homework": homework_list,
                 "notes": notes_list,
                 "behavior": behavior_data,
+                "librus_averages": librus_averages_data,
                 "lesson_topics": topics_list,
                 "current_semester": current_semester,
             }
