@@ -419,6 +419,12 @@ _HOMEWORK_ATTR_FIELDS = (
 )
 
 
+# Tresc zadania w atrybutach: do 300 znakow na pozycje, o ile caly stan miesci sie
+# w budzecie (limit recordera to 16 KB); pelna tresc jest w kalendarzu zadan.
+_HOMEWORK_CONTENT_MAX = 300
+_HOMEWORK_ATTRS_BUDGET = 15_000
+
+
 def _val_homework_count(data: dict[str, Any]) -> StateType:
     """Number of homework items due from today in the fetched window (30 days)."""
     return len(_upcoming(data.get("homework") or [], "due_date"))
@@ -434,17 +440,36 @@ def _attrs_homework(data: dict[str, Any]) -> dict[str, Any]:
     def _due_within(days: int) -> int:
         return sum(1 for h in items if _within(h.get("due_date"), days))
 
-    return {
-        "homework": [
-            {**{k: h.get(k) for k in _HOMEWORK_ATTR_FIELDS},
-             "days_until": days_until(h.get("due_date"))}
-            for h in items
-        ],
+    shown = [
+        {**{k: h.get(k) for k in _HOMEWORK_ATTR_FIELDS},
+         "days_until": days_until(h.get("due_date")),
+         **({"source": h["source"]} if h.get("source") else {})}
+        for h in items
+    ]
+    attrs = {
+        "homework": shown,
         "count": len(items),
         "by_subject": by_subject,
         "due_in_3_days": _due_within(3),
         "due_in_7_days": _due_within(7),
+        "content_truncated": False,
     }
+    # Tresc od najblizszych terminow, dopoki miesci sie w budzecie.
+    used = len(json.dumps(attrs, ensure_ascii=False).encode())
+    for view, h in zip(shown, items):
+        content = h.get("content") or ""
+        if not content:
+            continue
+        if len(content) > _HOMEWORK_CONTENT_MAX:
+            content = content[: _HOMEWORK_CONTENT_MAX - 1] + "…"
+            attrs["content_truncated"] = True
+        cost = len(json.dumps(content, ensure_ascii=False).encode()) + len(b', "content": ')
+        if used + cost > _HOMEWORK_ATTRS_BUDGET:
+            attrs["content_truncated"] = True
+            continue
+        view["content"] = content
+        used += cost
+    return attrs
 
 
 def _parse_grade_date(date_str: str) -> date | None:

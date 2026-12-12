@@ -365,6 +365,8 @@ def _homework_to_calendar_event(raw: dict) -> CalendarEvent | None:
         desc_parts.append(f"Nauczyciel: {raw['teacher']}")
     if raw.get("task_date"):
         desc_parts.append(f"Zadane: {raw['task_date']}")
+    if raw.get("content"):
+        desc_parts.append(f"Treść: {raw['content']}")
 
     return CalendarEvent(
         start=due,

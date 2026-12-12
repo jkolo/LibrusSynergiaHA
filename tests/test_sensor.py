@@ -415,6 +415,39 @@ def _hw(subject="Matematyka", days_until=2, due="auto"):
 
 
 class TestHomeworkSensor:
+    def test_content_shortened_to_300_and_flagged(self):
+        item = {**_hw(), "content": "z" * 500, "source": "gateway"}
+        attrs = _attrs_homework({"homework": [item]})
+        shown = attrs["homework"][0]
+        assert len(shown["content"]) == 300 and shown["content"].endswith("…")
+        assert shown["source"] == "gateway"
+        assert attrs["content_truncated"] is True
+
+    def test_short_content_kept_whole(self):
+        item = {**_hw(), "content": "Zrob zadanie 3.", "source": "gateway"}
+        attrs = _attrs_homework({"homework": [item]})
+        assert attrs["homework"][0]["content"] == "Zrob zadanie 3."
+        assert attrs["content_truncated"] is False
+
+    def test_html_only_items_have_no_content_key(self):
+        attrs = _attrs_homework({"homework": [_hw()]})
+        assert "content" not in attrs["homework"][0]
+        assert attrs["content_truncated"] is False
+
+    def test_content_dropped_when_attributes_would_exceed_budget(self):
+        import json as _json
+
+        items = [
+            {**_hw(), "content": "z" * 400, "href": str(i), "source": "gateway"}
+            for i in range(40)
+        ]
+        attrs = _attrs_homework({"homework": items})
+        assert len(attrs["homework"]) == 40  # lista zostaje w calosci
+        assert len(_json.dumps(attrs, ensure_ascii=False).encode()) < 16384
+        assert attrs["content_truncated"] is True
+        assert any("content" not in h for h in attrs["homework"])
+        assert "content" in attrs["homework"][0]  # najblizsze maja tresc
+
     def test_past_due_filtered_and_windows_follow_midnight(self, freezer):
         data = {"homework": [_hw(days_until=-1), _hw(days_until=2), _hw(days_until=9)]}
         assert _val_homework_count(data) == 2

@@ -408,6 +408,16 @@ def test_homework_to_event_description_has_context():
     assert "Zadane: 2026-09-25" in ev.description
 
 
+def test_homework_description_has_full_content():
+    content = "Linia 1.\nLinia 2. " + "x" * 600
+    ev = _homework_to_calendar_event(_hw(content=content))
+    assert f"Treść: {content}" in ev.description
+
+
+def test_homework_description_without_content_has_no_content_line():
+    assert "Treść" not in _homework_to_calendar_event(_hw()).description
+
+
 def test_homework_without_due_date_returns_none():
     assert _homework_to_calendar_event(_hw(due_date=None)) is None
 
