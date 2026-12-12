@@ -9,7 +9,7 @@ import random
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date as _date, datetime as _dt, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
@@ -67,6 +67,9 @@ from .humanize import build_headers, pick_user_agent
 T = TypeVar("T")
 
 _LOGGER = logging.getLogger(__name__)
+
+# Blokada ponownego logowania po chwilowym bledzie logowania (s).
+_TRANSIENT_LOGIN_BLOCK = 120
 
 # (connect, read) w sekundach dla kazdego zapytania do Librusa.
 _REQUEST_TIMEOUT = (10, 30)
@@ -521,14 +524,20 @@ def _refresh_oauth(client: Client) -> None:
     try:
         client.refresh_oauth()  # cookie oauth_token wymagane przez gateway API
     except AuthorizationError as err:
-        raise TokenError(f"Gateway API: oauth refresh rejected: {err}") from err
+        # librus-apix zglasza to samo dla kazdego kodu != 200. Tylko 401/403 to
+        # brak dostepu; 5xx/429 to awaria — zwykly wyjatek (None, bez blokady).
+        status = getattr(getattr(client, "_session", None), "last_status", None)
+        if status in (401, 403):
+            raise TokenError(f"Gateway API: oauth refresh rejected ({status})") from err
+        raise RuntimeError(f"Gateway API: oauth refresh failed (HTTP {status})") from err
 
 
 def _gateway_get(client: Client, url: str) -> Any:
-    """GET na gateway API; HTTP 401 to TokenError, nie "pusta odpowiedz"."""
+    """GET na gateway API; HTTP 401/403 to TokenError, nie "pusta odpowiedz"."""
     response = client.get(url)
-    if getattr(response, "status_code", None) == 401:
-        raise TokenError(f"Gateway API: HTTP 401 for {url}")
+    status = getattr(response, "status_code", None)
+    if status in (401, 403):
+        raise TokenError(f"Gateway API: HTTP {status} for {url}")
     return response
 
 
@@ -636,7 +645,10 @@ def isolated_client() -> Client:
         # restartu HA (requests domyslnie czeka bez limitu).
         if kwargs.get("timeout") is None:
             kwargs["timeout"] = _REQUEST_TIMEOUT
-        return orig_request(method, url, **kwargs)
+        response = orig_request(method, url, **kwargs)
+        # Biblioteka nie ujawnia kodu odpowiedzi przy bledzie (np. refresh_oauth).
+        session.last_status = response.status_code
+        return response
 
     session.request = _request
     # Biblioteka owija kazde zapytanie w `with self._session as s`, co zamyka
@@ -656,12 +668,20 @@ def close_client(client: Client | None) -> None:
         _LOGGER.debug("Closing Librus connections failed", exc_info=True)
 
 
-def _token_still_valid(client: Client) -> bool:
-    """True gdy token dziala — sonda na stronie informacji o uczniu."""
+def _token_still_valid(client: Client) -> bool | None:
+    """Sonda sesji na stronie informacji o uczniu.
+
+    True — sesja dziala; False — TokenError (martwa sesja); None — nie wiemy
+    (timeout, blad sieci, zly format): nie wolno ani wymuszac reauth, ani
+    uznawac modulu za niedostepny.
+    """
     try:
         get_student_information(client)
-    except Exception:  # noqa: BLE001 — kazda porazka = nie wiemy, traktuj jak wygasly
+    except TokenError:
         return False
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Session probe inconclusive", exc_info=True)
+        return None
     return True
 
 
@@ -676,10 +696,26 @@ def _current_semester() -> int:
     return 1 if m >= 9 else 2
 
 
+@dataclass
+class AuthState:
+    """Stan logowania konta, ktory musi przezyc ponowne tworzenie klienta.
+
+    HA tworzy `LibrusApiClient` od nowa przy kazdej probie setupu
+    (ConfigEntryNotReady), wiec backoff i liczniki trzymamy poza nim
+    (`hass.data[DOMAIN][entry_id]`).
+    """
+
+    failures: int = 0
+    blocked_until: float = 0.0
+    no_access: dict[str, float] = field(default_factory=dict)
+    no_access_count: dict[str, int] = field(default_factory=dict)
+
+
 # Etykiety `_with_retry`, ktorych "Brak dostepu" nie blokuje: uslugi na zadanie
-# (uzytkownik chce wynik) i strona informacji o uczniu (sonda sesji).
+# (uzytkownik chce wynik), strona informacji o uczniu (sonda sesji) i oceny.
 _NO_BLOCK_LABELS = frozenset({
-    "message_content", "attachment", "list_messages", "student information",
+    "message_content", "attachment", "student information",
+    "grades",  # oceny same obsluguja brak modulu (zwracaja [])
 })
 
 
@@ -700,6 +736,7 @@ class LibrusApiClient:
         *,
         rng: random.Random | None = None,
         humanize: bool = True,
+        auth_state: AuthState | None = None,
     ) -> None:
         """Initialize the client.
 
@@ -718,12 +755,11 @@ class LibrusApiClient:
         self._client: Client | None = None
         self._token: Any | None = None
         self._auth_lock = asyncio.Lock()
-        # Odrzucone hasla z rzedu i moment (monotonic) konca blokady logowania.
-        self._auth_failures = 0
-        self._auth_blocked_until = 0.0
-        # Moduly bez dostepu: etykieta -> koniec blokady (monotonic) i licznik.
-        self._no_access: dict[str, float] = {}
-        self._no_access_count: dict[str, int] = {}
+        # Odrzucone hasla z rzedu, koniec blokady logowania i moduly bez
+        # dostepu (monotonic) — we wspolnym AuthState (przezywa retry setupu).
+        self._auth_state = auth_state or AuthState()
+        # Cykl mial fetchery pominiete z powodu logowania/przerwy (patrz koordynator).
+        self._login_skipped = False
         self._rng = rng or random.Random()
         # Konto bez modulu ocen (LukMaverick/LibrusSynergiaHA#10) — loguj raz.
         self._grades_module_missing = False
@@ -761,6 +797,46 @@ class LibrusApiClient:
         librus_urls.HEADERS.clear()
         librus_urls.HEADERS.update(self._headers)
 
+    @property
+    def _auth_failures(self) -> int:
+        return self._auth_state.failures
+
+    @_auth_failures.setter
+    def _auth_failures(self, value: int) -> None:
+        self._auth_state.failures = value
+
+    @property
+    def _auth_blocked_until(self) -> float:
+        return self._auth_state.blocked_until
+
+    @_auth_blocked_until.setter
+    def _auth_blocked_until(self, value: float) -> None:
+        self._auth_state.blocked_until = value
+
+    @property
+    def _no_access(self) -> dict[str, float]:
+        return self._auth_state.no_access
+
+    @property
+    def _no_access_count(self) -> dict[str, int]:
+        return self._auth_state.no_access_count
+
+    def take_login_skipped(self) -> bool:
+        """Czy od ostatniego odbioru jakis fetcher pominieto przez logowanie/przerwe."""
+        skipped, self._login_skipped = self._login_skipped, False
+        return skipped
+
+    def credential_retry_delay(self) -> float | None:
+        """Sekundy do kolejnej proby logowania po PIERWSZYM odrzuceniu hasla.
+
+        Dzieki temu prawdziwie zmienione haslo nie czeka pelnego interwalu na
+        reauth. None, gdy nie ma oczekujacego odrzucenia.
+        """
+        if self._auth_failures != 1:
+            return None
+        remaining = max(self._auth_blocked_until - time.monotonic(), 0.0)
+        return remaining + self._rng.uniform(5.0, 30.0)
+
     def _reset_auth(self) -> None:
         """Reset authentication state to force re-authentication on next call."""
         close_client(self._client)
@@ -781,7 +857,14 @@ class LibrusApiClient:
         Pierwsze odrzucenie hasla tez daje `LibrusTransientError`, ale uruchamia
         backoff (5 min, x2, max 2 h) — kolejna proba logowania jest dopiero po nim.
         """
+        seen_client = self._client
         async with self._auth_lock:
+            if (
+                self._client is not None
+                and self._token
+                and self._client is not seen_client
+            ):
+                return True  # inna korutyna zdazyla sie zalogowac
             now = time.monotonic()
             if now < self._auth_blocked_until:
                 _LOGGER.debug(
@@ -794,6 +877,7 @@ class LibrusApiClient:
                 # first request to /OAuth/Authorization uses urls.HEADERS.
                 self._apply_headers()
                 loop = asyncio.get_running_loop()
+                close_client(self._client)  # zastepowany klient nie moze wyciekac
                 self._client = await loop.run_in_executor(None, isolated_client)
                 self._token = await loop.run_in_executor(
                     None, self._client.get_token, self.username, self.password
@@ -804,6 +888,7 @@ class LibrusApiClient:
                     self.username,
                 )
                 self._reset_auth()
+                self._block_login_briefly()
                 raise LibrusMaintenanceError("Librus maintenance") from err
             except (AuthorizationError, TokenKeyError) as err:
                 self._auth_failures += 1
@@ -827,11 +912,21 @@ class LibrusApiClient:
                     type(err).__name__, err,
                 )
                 _LOGGER.debug("Login failure traceback", exc_info=True)
+                self._block_login_briefly()
                 raise LibrusTransientError(str(err)) from err
             self._auth_failures = 0
             self._auth_blocked_until = 0.0
             _LOGGER.debug("Authentication successful for %s", self.username)
             return True
+
+    def _block_login_briefly(self) -> None:
+        """Krotka blokada po chwilowym bledzie logowania (bez licznika porazek).
+
+        Bez niej kazdy kolejny fetcher w cyklu logowalby sie od nowa.
+        """
+        self._auth_blocked_until = max(
+            self._auth_blocked_until, time.monotonic() + _TRANSIENT_LOGIN_BLOCK
+        )
 
     def _block_no_access(self, label: str) -> None:
         """Pomijaj modul `label`: godzine przy pierwszym razie, dobe przy powtorce."""
@@ -891,9 +986,11 @@ class LibrusApiClient:
                 return result
             except LibrusMaintenanceError:
                 _LOGGER.info("Librus maintenance — skipping %s", label)
+                self._login_skipped = True
                 return None
             except LibrusTransientError as err:
                 _LOGGER.debug("Chwilowy blad logowania przy %s: %s", label, err)
+                self._login_skipped = True
                 return None
             except LibrusAuthError:
                 raise
@@ -903,10 +1000,19 @@ class LibrusApiClient:
                         "Token expired fetching %s (attempt %d/2), re-authenticating...",
                         label, attempt + 1,
                     )
-                    self._reset_auth()
+                    # Inna korutyna mogla w miedzyczasie zalogowac nowego klienta.
+                    if self._client is client:
+                        self._reset_auth()
                     continue
                 loop = asyncio.get_running_loop()
-                if not await loop.run_in_executor(None, _token_still_valid, client):
+                valid = await loop.run_in_executor(None, _token_still_valid, client)
+                if valid is None:
+                    _LOGGER.warning(
+                        "Nie mozna rozstrzygnac, czy sesja dziala (%s) — pomijam",
+                        label,
+                    )
+                    return None
+                if valid is False:
                     self._reset_auth()
                     raise LibrusAuthError(
                         f"Session invalid right after login fetching {label}"
@@ -956,8 +1062,11 @@ class LibrusApiClient:
                 # (np. zerowka) ma jednak wazny token — sprawdzamy to na
                 # stronie informacji o uczniu. Wygasly token idzie dalej do
                 # _with_retry (re-auth).
-                if not _token_still_valid(client):
+                valid = _token_still_valid(client)
+                if valid is False:
                     raise
+                if valid is None:
+                    return None  # sonda niejednoznaczna — nie zgadujemy
                 if not self._grades_module_missing:
                     _LOGGER.info(
                         "Konto nie ma modułu ocen (Brak dostępu przy ważnym "
@@ -1645,6 +1754,8 @@ class LibrusApiClient:
         except Exception as exc:
             _LOGGER.warning("Could not fetch message content for %s: %s", href, exc)
             return None
+        finally:
+            self.close_connections()
 
 
     async def async_download_attachment(self, attachment_url: str) -> dict[str, Any] | None:
@@ -1740,6 +1851,8 @@ class LibrusApiClient:
         except Exception as exc:
             _LOGGER.warning("Could not download attachment %s: %s", attachment_url, exc)
             return None
+        finally:
+            self.close_connections()
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: LibrusConfigEntry) -> None:
@@ -1936,6 +2049,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: LibrusConfigEntry) -> bo
         entry.data[CONF_PASSWORD],
         rng=rng,
         humanize=humanize,
+        # Backoff logowania musi przezyc ponowne tworzenie klienta przy retry setupu.
+        auth_state=hass.data.setdefault(DOMAIN, {}).setdefault(
+            entry.entry_id, AuthState()
+        ),
     )
 
     # Coordinator wykonuje pierwszy login w _async_setup() podczas
