@@ -167,6 +167,13 @@ def _is_tracked_attendance(att: dict) -> bool:
     return any(att.get(flag) for flag in _TRACKED_ATTENDANCE)
 
 
+def _grade_key(grade: dict) -> tuple:
+    """Identity of a grade: dwie takie same oceny tego dnia w roznych kategoriach to dwa wpisy."""
+    return (
+        grade["subject"], grade["date"], grade["grade"], grade.get("category", ""),
+    )
+
+
 def _schedule_key(ev: dict) -> tuple:
     """Identity of a schedule entry: (Librus link, date) when present, else content.
 
@@ -426,10 +433,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _add_lru(self._seen_message_hrefs, msg.get("href", ""))
         elif domain == "grades":
             for grade in data.get("grades", []) or []:
-                _add_lru(
-                    self._seen_grade_ids,
-                    (grade["subject"], grade["date"], grade["grade"]),
-                )
+                _add_lru(self._seen_grade_ids, _grade_key(grade))
         elif domain == "upcoming_exams":
             for exam in data.get("upcoming_exams", []) or []:
                 _add_lru(self._seen_exam_ids, _schedule_key(exam))
@@ -1090,7 +1094,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _emit_grades(self, grades: list[dict] | None) -> None:
         for grade in grades or []:
-            grade_id = (grade["subject"], grade["date"], grade["grade"])
+            grade_id = _grade_key(grade)
             if grade_id not in self._seen_grade_ids:
                 _add_lru(self._seen_grade_ids, grade_id)
                 _LOGGER.debug("New grade: %s %s", grade["subject"], grade["grade"])
@@ -1105,6 +1109,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "date": grade["date"],
                     "category": grade["category"],
                     "description": grade.get("description", ""),
+                    "comment": grade.get("comment", ""),
                     "teacher": grade["teacher"],
                 })
 

@@ -257,3 +257,24 @@ async def test_event_entity_fires_one_state_change_per_pending_item(
     assert [e.data["new_state"].attributes["subject"] for e in grade_changes] == [
         "Matematyka", "Matematyka", "Polski",
     ]
+
+
+async def test_same_day_same_value_different_category_gives_two_events(
+    hass: HomeAssistant, fake_client_with_messages
+):
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client_with_messages)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    kartkowka = dict(_grade("Mat", "5"), category="Kartkowka", comment="Brawo")
+    sprawdzian = dict(_grade("Mat", "5"), category="Sprawdzian")
+    fake_client_with_messages.async_get_grades = AsyncMock(
+        return_value=[kartkowka, sprawdzian]
+    )
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    items = coordinator.consume_pending_events("new_grade")
+    assert [i["category"] for i in items] == ["Kartkowka", "Sprawdzian"]
+    assert items[0]["comment"] == "Brawo"
+    assert items[1]["comment"] == ""
