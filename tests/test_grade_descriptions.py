@@ -252,6 +252,7 @@ async def test_coordinator_copies_description_text_and_comment(hass, mock_studen
     client.async_get_behavior = AsyncMock(return_value={})
     client.async_get_librus_averages = AsyncMock(return_value={})
     client.async_get_attendance_stats = AsyncMock(return_value=None)
+    client.async_get_homework_assignments = AsyncMock(return_value=None)
     coordinator = LibrusDataUpdateCoordinator(hass, client)
     await coordinator.async_refresh()
     (stored,) = coordinator.data["grades_by_subject"]["matematyka"]

@@ -77,6 +77,7 @@ def mock_librus_client(mock_student_info) -> Generator[MagicMock, None, None]:
         instance.async_get_attendance = AsyncMock(return_value=[])
         instance.async_get_homework = AsyncMock(return_value=[])
         instance.async_get_notes = AsyncMock(return_value=[])
+        instance.async_get_homework_assignments = AsyncMock(return_value=None)
         instance.async_get_behavior = AsyncMock(return_value={})
         instance.async_get_librus_averages = AsyncMock(return_value={})
         instance.async_get_completed_lessons = AsyncMock(return_value=[])

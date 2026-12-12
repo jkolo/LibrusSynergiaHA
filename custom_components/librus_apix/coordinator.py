@@ -43,6 +43,7 @@ from .const import (
     SCAN_INTERVAL,
 )
 from .grade_corrections import link_grade_corrections
+from .homework_merge import merge_homework
 from .lesson_tags import TAG_KINDS, lesson_tag
 from .time_utils import days_until, is_recent, schedule_months_ahead, today as _today
 from .humanize import (
@@ -125,8 +126,20 @@ SEED_DOMAINS = (
 )
 
 
+# Wylacznik kanalu gateway (`HomeWorkAssignments`): False = tylko lista HTML,
+# bez zapytan o tresc zadan.
+_HOMEWORK_GATEWAY_ENABLED = True
+_HOMEWORK_DAYS_AHEAD = 30
+
+
 def _homework_key(hw: dict) -> tuple:
-    """Identity of a homework item for new-item detection."""
+    """Identity of a homework item for new-item detection.
+
+    Znormalizowane id zadania (z HTML `href` albo gateway `Id`), bo zmiana
+    tematu nie moze dawac "nowego" zadania; bez id — krotka pol (stary ksztalt).
+    """
+    if hw.get("id"):
+        return ("id", hw["id"])
     return (
         hw.get("subject", ""), hw.get("due_date_raw", ""),
         hw.get("category", ""), hw.get("topic", ""),
@@ -747,7 +760,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
                 "attendance": self.client.async_get_attendance,
                 "announcements": self.client.async_get_announcements,
-                "homework": self.client.async_get_homework,
+                "homework": self._fetch_homework,
                 "notes": self.client.async_get_notes,
                 "attendance_stats": self.client.async_get_attendance_stats,
                 "lesson_topics": self.client.async_get_completed_lessons,
@@ -1304,6 +1317,33 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "previous": previous,
             })
 
+    async def _fetch_homework(self) -> list[dict[str, Any]] | None:
+        """Lista HTML zadan scalona z trescia z gateway API (jesli dostepna).
+
+        `None` tylko gdy zawiodla lista HTML (wtedy koordynator zostaje przy
+        cache). Gateway `None` (blad) nie psuje cyklu: zostaja pozycje HTML, a
+        tresc i pozycje tylko-z-gateway z poprzedniego cyklu. Gateway `[]`
+        (konto bez modulu) to HTML bez tresci. Do logu trafiaja same liczniki.
+        """
+        html = await self.client.async_get_homework()
+        if html is None:
+            return None
+        gateway = None
+        if _HOMEWORK_GATEWAY_ENABLED:
+            gateway = await self.client.async_get_homework_assignments()
+        merged, stats = merge_homework(
+            html, gateway, _today(), (self.data or {}).get("homework"),
+            _HOMEWORK_DAYS_AHEAD,
+        )
+        if stats is not None:
+            _LOGGER.debug(
+                "Homework gateway: matched=%d gateway_only=%d html_only=%d unread=%d",
+                stats["matched"], stats["gateway_only"], stats["html_only"], stats["unread"],
+            )
+        elif _HOMEWORK_GATEWAY_ENABLED:
+            _LOGGER.debug("Homework gateway: unavailable, HTML only (%d)", len(html))
+        return merged
+
     def _emit_homework(self, homework: list[dict] | None) -> None:
         for hw in homework or []:
             hw_key = _homework_key(hw)
@@ -1318,6 +1358,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "category": hw.get("category", ""),
                     "teacher": hw.get("teacher", ""),
                     "topic": hw.get("topic", ""),
+                    "content": _short_description(hw.get("content", "")),
                     "task_date": hw.get("task_date", ""),
                     "due_date": hw.get("due_date"),
                     "days_until": days_until(hw.get("due_date")),

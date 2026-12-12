@@ -209,3 +209,108 @@ async def test_missing_field_or_bad_json_gives_none_without_block(hass, make_cli
     assert await client.async_get_homework_assignments() is None
     assert "homework_assignments" not in client._no_access
     assert client._token == "t"
+
+
+# ---------------------------------------------------------------------------
+# merge_homework (czysta funkcja)
+# ---------------------------------------------------------------------------
+
+from datetime import date  # noqa: E402
+
+from custom_components.librus_apix.homework_merge import (  # noqa: E402
+    merge_homework,
+    normalize_homework_id,
+)
+
+TODAY = date(2026, 11, 10)
+
+
+def _html(href, due="2026-11-12", **kw):
+    h = {
+        "subject": "Geografia", "topic": "Temat HTML", "category": "Projekt",
+        "teacher": "Anna Kowalska", "task_date": "2026-11-02", "due_date": due,
+        "due_date_raw": f"{due} czwartek", "href": href,
+    }
+    h.update(kw)
+    return h
+
+
+def _gw(id_, due="2026-11-12", **kw):
+    g = {
+        "id": id_, "topic": "Temat GW", "content": f"Tresc {id_}", "subject": "Geografia",
+        "category": "Projekt", "teacher": "Anna Kowalska", "task_date": "2026-11-02",
+        "due_date": due, "read": True,
+    }
+    g.update(kw)
+    return g
+
+
+def test_normalize_homework_id():
+    assert normalize_homework_id("0042") == "42"
+    assert normalize_homework_id(42) == "42"
+    assert normalize_homework_id(" 7 ") == "7"
+    assert normalize_homework_id("") is None
+    assert normalize_homework_id(None) is None
+    assert normalize_homework_id("abc") is None
+
+
+def test_matched_gateway_only_and_html_only():
+    html = [_html("0100"), _html("200")]
+    gateway = [_gw("100", read=False), _gw("300", due="2026-11-20"), _gw("999", due="2026-12-31")]
+    merged, stats = merge_homework(html, gateway, TODAY)
+
+    by_id = {h["id"]: h for h in merged}
+    assert set(by_id) == {"100", "200", "300"}  # 999 poza oknem: pomijane
+    assert by_id["100"]["content"] == "Tresc 100"
+    assert by_id["100"]["source"] == "gateway"
+    assert by_id["100"]["topic"] == "Temat HTML"  # pola HTML bez zmian
+    assert by_id["200"]["source"] == "html" and "content" not in by_id["200"]
+    gw_only = by_id["300"]
+    assert gw_only["source"] == "gateway" and gw_only["content"] == "Tresc 300"
+    assert (gw_only["subject"], gw_only["teacher"], gw_only["category"]) == (
+        "Geografia", "Anna Kowalska", "Projekt")
+    assert gw_only["topic"] == "Temat GW" and gw_only["due_date"] == "2026-11-20"
+    assert stats == {"matched": 1, "gateway_only": 1, "html_only": 1, "unread": 1}
+
+
+def test_window_filter_edges():
+    gateway = [
+        _gw("1", due="2026-11-09"),  # wczoraj
+        _gw("2", due="2026-11-10"),  # dzis
+        _gw("3", due="2026-12-10"),  # +30
+        _gw("4", due="2026-12-11"),  # +31
+        _gw("5", due=None),
+    ]
+    merged, stats = merge_homework([], gateway, TODAY)
+    assert [h["id"] for h in merged] == ["2", "3"]
+    assert stats["gateway_only"] == 2
+
+
+def test_gateway_none_keeps_previous_content_and_gateway_only():
+    previous, _ = merge_homework(
+        [_html("100")], [_gw("100"), _gw("300", due="2026-11-20")], TODAY
+    )
+    merged, stats = merge_homework([_html("100"), _html("200")], None, TODAY, previous)
+
+    by_id = {h["id"]: h for h in merged}
+    assert by_id["100"]["content"] == "Tresc 100" and by_id["100"]["source"] == "gateway"
+    assert by_id["200"]["source"] == "html"
+    assert by_id["300"]["content"] == "Tresc 300"  # nie znika na czas awarii
+    assert stats is None
+
+
+def test_gateway_none_drops_previous_gateway_only_outside_window():
+    previous, _ = merge_homework([], [_gw("300", due="2026-11-20")], TODAY)
+    merged, _ = merge_homework([], None, date(2026, 11, 25), previous)
+    assert merged == []
+
+
+def test_empty_gateway_means_html_only_without_content():
+    merged, stats = merge_homework([_html("100")], [], TODAY)
+    assert merged[0]["source"] == "html" and "content" not in merged[0]
+    assert stats == {"matched": 0, "gateway_only": 0, "html_only": 1, "unread": 0}
+
+
+def test_html_item_without_readable_id_stays_html_only():
+    merged, _ = merge_homework([_html("")], [_gw("100")], TODAY)
+    assert merged[0]["source"] == "html" and "id" not in merged[0]

@@ -19,7 +19,8 @@ SCAN_INTERVAL = timedelta(hours=2)
 #    subject/topic (pakiet parserow planu i terminarza).
 # 4: klucz oceny z kategoria, klucz nieobecnosci = href (albo data/lekcja/
 #    przedmiot) + zapamietany symbol, klucze zmian planu lekcji.
-SEEN_SCHEMA = 4
+# 5: klucz zadania domowego = znormalizowane id zadania (HTML href / gateway Id).
+SEEN_SCHEMA = 5
 
 # Default values
 DEFAULT_MESSAGES_COUNT = 10

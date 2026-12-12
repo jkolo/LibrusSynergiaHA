@@ -307,6 +307,7 @@ def coord_client(mock_student_info):
     c.async_get_behavior = AsyncMock(return_value={})
     c.async_get_librus_averages = AsyncMock(return_value={})
     c.async_get_attendance_stats = AsyncMock(return_value=None)
+    c.async_get_homework_assignments = AsyncMock(return_value=None)
     c.take_partial = MagicMock(return_value=set())
     return c
 

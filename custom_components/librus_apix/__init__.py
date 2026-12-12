@@ -57,6 +57,7 @@ from requests.cookies import RequestsCookieJar
 
 from ._data_store import LibrusDataStore
 from ._message_store import ReadMessagesStore
+from .homework_merge import normalize_homework_id
 from .const import (
     DEFAULT_BASE_MINUTES,
     DEFAULT_HUMANIZE,
@@ -821,14 +822,6 @@ def _gateway_get(client: Client, url: str) -> Any:
     if status in (401, 403):
         raise TokenError(f"Gateway API: HTTP {status} for {url}")
     return response
-
-
-def normalize_homework_id(value: Any) -> str | None:
-    """Id zadania (segment `onclick` z HTML albo `Id` z gateway) jako `str(int)`."""
-    try:
-        return str(int(str(value).strip()))
-    except (TypeError, ValueError):
-        return None
 
 
 def _ref_id(ref: Any) -> Any:

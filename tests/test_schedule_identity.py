@@ -28,9 +28,9 @@ def _ev(**over):
 
 
 def test_seen_schema_covers_current_key_shapes():
-    # v3: terminarz i zadania; v4: oceny z kategoria, nieobecnosci, zmiany planu.
+    # v3: terminarz i zadania; v4: oceny z kategoria, nieobecnosci, zmiany planu; v5: zadania po id.
     # STORAGE_VERSION bez zmian.
-    assert SEEN_SCHEMA == 4
+    assert SEEN_SCHEMA == 5
 
 
 def test_schedule_key_is_href_and_date_when_href_present():
