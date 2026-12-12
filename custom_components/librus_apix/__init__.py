@@ -57,7 +57,7 @@ from requests.cookies import RequestsCookieJar
 
 from ._data_store import LibrusDataStore
 from ._message_store import ReadMessagesStore
-from .homework_merge import normalize_homework_id
+from .homework_merge import GATEWAY_BLOCKED, _GatewayBlocked, normalize_homework_id
 from .const import (
     DEFAULT_BASE_MINUTES,
     DEFAULT_HUMANIZE,
@@ -795,6 +795,8 @@ _GATEWAY_HOMEWORK = f"{_GATEWAY_V2}/HomeWorkAssignments"
 # Slowniki zadan od nauczycieli trzymane w kliencie `_HOMEWORK_DICT_TTL` sekund
 # (jedno pobranie na dobe).
 _HOMEWORK_DICT_TTL = 24 * 3600
+# Odswiezenie slownika po braku Id i ponowienie po nieudanym pobraniu: najwyzej co 6 h.
+_HOMEWORK_DICT_RETRY = 6 * 3600
 _HOMEWORK_ACCESS_CODES = ("access", "unauthorized", "forbidden", "deny")
 
 # Pole `Positive` w uwagach gateway API (wg forka procaktomasz/LibrusSynergiaHA,
@@ -1190,7 +1192,7 @@ class LibrusApiClient:
         # Szkola bez uwag w gateway API — ostrzegaj raz, potem debug.
         self._notes_warned = False
         # Slowniki gateway dla zadan od nauczycieli: zasob -> (czas, {Id: wartosc}).
-        self._hw_dicts: dict[str, tuple[float, dict[Any, Any]]] = {}
+        self._hw_dicts: dict[str, tuple[float, dict[Any, Any], bool]] = {}
         self._attendance_warned = False
         self._attendance_stats_logged = False
         self._humanize = humanize
@@ -2080,53 +2082,81 @@ class LibrusApiClient:
 
     def _homework_dictionary(
         self, client: Client, resource: str, list_key: str,
-        value: Callable[[dict], Any],
+        value: Callable[[dict], Any], needed: set[Any],
     ) -> dict[Any, Any]:
-        """Slownik Id -> wartosc z gateway API, z cache w kliencie na 24 h.
+        """Slownik Id -> wartosc z gateway API, z cache w kliencie.
 
-        Nieudane pobranie nie jest zapamietywane (kolejny cykl sprobuje ponownie);
-        zostaje wtedy ostatni znany slownik albo pusty.
+        Pobierany raz na 24 h. Brak potrzebnego Id (nowa kategoria, nauczyciel)
+        odswieza go wczesniej, ale najwyzej co 6 h; nieudane pobranie (blad HTTP,
+        zly JSON) tez jest pamietane 6 h, zeby nie ponawiac go co cykl.
         """
         cached = self._hw_dicts.get(resource)
         now = time.monotonic()
-        if cached is not None and now - cached[0] < _HOMEWORK_DICT_TTL:
-            return cached[1]
+        if cached is not None:
+            stamp, data, failed = cached
+            age = now - stamp
+            if failed:
+                if age < _HOMEWORK_DICT_RETRY:
+                    return data
+            elif age < _HOMEWORK_DICT_TTL and (
+                needed <= data.keys() or age < _HOMEWORK_DICT_RETRY
+            ):
+                return data
         try:
-            entries = client.get(f"{_GATEWAY_V2}/{resource}").json().get(list_key)
+            response = client.get(f"{_GATEWAY_V2}/{resource}")
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and status >= 400:
+                raise ValueError(f"HTTP {status}")
+            entries = response.json().get(list_key)
             if not isinstance(entries, list):
                 raise ValueError(f"brak listy {list_key}")
-            data = {e["Id"]: value(e) for e in entries if isinstance(e, dict) and "Id" in e}
+            fresh = {e["Id"]: value(e) for e in entries if isinstance(e, dict) and "Id" in e}
         except Exception as err:  # noqa: BLE001 — slownik jest opcjonalny
             _LOGGER.debug("Zadania od nauczycieli: slownik %s niedostepny: %s", resource, err)
-            return cached[1] if cached else {}
-        self._hw_dicts[resource] = (now, data)
-        return data
+            previous = cached[1] if cached else {}
+            self._hw_dicts[resource] = (now, previous, True)
+            return previous
+        self._hw_dicts[resource] = (now, fresh, False)
+        return fresh
 
-    async def async_get_homework_assignments(self) -> list[dict[str, Any]] | None:
+    async def async_get_homework_assignments(
+        self,
+    ) -> list[dict[str, Any]] | _GatewayBlocked | None:
         """Lista zadan od nauczycieli z gateway API (`HomeWorkAssignments`).
 
         Tylko lista JSON (nigdy `homework_detail`). Pola: `id` (`str(int(Id))`),
-        `topic`, `content` (pelna tresc), `subject`, `category`, `teacher`,
-        `task_date`, `due_date` (ISO albo None), `read` (czy ktos z uczniow juz
-        przeczytal — flaga z API; sluzy tylko statystyce debug).
+        `topic`, `content` (pelna tresc), `subject`, `category`, `teacher`
+        ("Imie Nazwisko"; format kolumny HTML nie jest znany), `task_date`,
+        `due_date` (ISO albo None), `read` (czy ktos z uczniow juz przeczytal —
+        flaga z API; tylko do statystyki debug).
 
-        401/403 albo kod bledu dostepu w JSON-ie (konto bez modulu, np.
-        rodzica): blokada modulu przez `_with_retry` i `[]`. Brak pola albo inny
-        blad: `None` bez blokady i bez resetu logowania.
+        401/403 na liscie (po udanym `refresh_oauth`) albo kod bledu dostepu w
+        JSON-ie to konto bez modulu (np. rodzica), nie wygasla sesja: blokada
+        modulu (`_block_no_access`) i `GATEWAY_BLOCKED`, bez resetu logowania.
+        401/403 z samego `refresh_oauth` idzie zwykla sciezka `TokenError`
+        (tez konczy sie blokada albo reauth). Pusta lista `[]` to naprawde brak
+        zadan. Inny blad albo brak pola: `None`, bez blokady.
         """
         label = "homework_assignments"
 
-        def _work(client: Client) -> list[dict[str, Any]] | None:
+        def _work(client: Client) -> Any:
             _refresh_oauth(client)
+            response = client.get(_GATEWAY_HOMEWORK)
+            status = getattr(response, "status_code", None)
+            if status in (401, 403):
+                return GATEWAY_BLOCKED
+            if isinstance(status, int) and status >= 400:
+                _LOGGER.debug("Zadania od nauczycieli: HTTP %s", status)
+                return None
             try:
-                payload = _gateway_get(client, _GATEWAY_HOMEWORK).json()
+                payload = response.json()
             except ValueError:
                 payload = None
             raw = payload.get("HomeWorkAssignments") if isinstance(payload, dict) else None
             if raw is None:
                 code = str(payload.get("Code") or "").lower() if isinstance(payload, dict) else ""
                 if any(word in code for word in _HOMEWORK_ACCESS_CODES):
-                    raise TokenError(f"Gateway API: brak dostepu do HomeWorkAssignments ({code})")
+                    return GATEWAY_BLOCKED
                 _LOGGER.debug(
                     "Zadania od nauczycieli: brak pola 'HomeWorkAssignments': %s",
                     str(payload)[:200],
@@ -2134,26 +2164,33 @@ class LibrusApiClient:
                 return None
             if not isinstance(raw, list):
                 return None
+            raw = [z for z in raw if isinstance(z, dict)]
             if not raw:
                 return []
+
+            def _ids(field: str) -> set[Any]:
+                return {_ref_id(z.get(field)) for z in raw} - {None}
+
             lessons = self._homework_dictionary(
-                client, "Lessons", "Lessons", lambda e: _ref_id(e.get("Subject"))
+                client, "Lessons", "Lessons", lambda e: _ref_id(e.get("Subject")),
+                _ids("Lesson"),
             )
             subjects = self._homework_dictionary(
-                client, "Subjects", "Subjects", lambda e: (e.get("Name") or "").strip()
+                client, "Subjects", "Subjects", lambda e: (e.get("Name") or "").strip(),
+                {lessons.get(i) for i in _ids("Lesson")} - {None},
             )
             categories = self._homework_dictionary(
                 client, "HomeWorkAssignments/Categories", "Categories",
                 lambda e: (e.get("CategoryName") or e.get("Name") or "").strip(),
+                _ids("Category"),
             )
             users = self._homework_dictionary(
                 client, "Users", "Users",
                 lambda e: f"{e.get('FirstName', '')} {e.get('LastName', '')}".strip(),
+                _ids("Teacher"),
             )
             items: list[dict[str, Any]] = []
             for z in raw:
-                if not isinstance(z, dict):
-                    continue
                 hw_id = normalize_homework_id(z.get("Id"))
                 if hw_id is None:
                     continue
@@ -2175,9 +2212,16 @@ class LibrusApiClient:
                 })
             return items
 
+        # `_with_retry` zeruje licznik blokad po kazdym zakonczonym `_work`; bez
+        # przywrocenia powtorna blokada trwalaby zawsze godzine zamiast doby.
+        prior_count = self._no_access_count.get(label, 0)
         result = await self._with_retry(label, _work)
+        if result is GATEWAY_BLOCKED:
+            self._no_access_count[label] = prior_count
+            self._block_no_access(label)
+            return GATEWAY_BLOCKED
         if result is None and time.monotonic() < self._no_access.get(label, 0.0):
-            return []  # modul zablokowany (brak dostepu): jak pusta lista
+            return GATEWAY_BLOCKED  # blokada aktywna albo ustawiona przez _with_retry
         return result
 
     async def async_get_attendance_stats(self) -> dict[str, Any] | None:
