@@ -664,8 +664,9 @@ def _librus_average(data: dict[str, Any], subject: str) -> float | None:
     return value if isinstance(value, (int, float)) else None
 
 
-# Dlugosc opisu slownego oceny w atrybutach (limit recordera 16 KB).
-_DESCRIPTION_TEXT_LIMIT = 200
+# Dlugosc tekstow oceny w atrybutach (limit recordera 16 KB).
+_DESCRIPTION_TEXT_LIMIT = 80
+_COMMENT_LIMIT = 200
 
 
 def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
@@ -680,8 +681,8 @@ def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
         "weight": g.get("weight"),
         "counts": g.get("counts"),
         "teacher": g.get("teacher", ""),
-        "title": g.get("title", ""),
-        "comment": g.get("comment", ""),
+        "title": (g.get("title") or "")[:_COMMENT_LIMIT],
+        "comment": (g.get("comment") or "")[:_COMMENT_LIMIT],
         "is_recent": bool(g.get("is_recent", False)),
         "correction_of": g.get("correction_of"),
         "corrected_by": g.get("corrected_by"),
@@ -689,6 +690,8 @@ def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
     # Pola opcjonalne tylko gdy sa — atrybuty musza zmiescic sie w 16 KB.
     if g.get("percent") is not None:
         detail["percent"] = g["percent"]
+    if g.get("max_points") is not None:
+        detail["max_points"] = g["max_points"]
     if g.get("description_text"):
         detail["description_text"] = g["description_text"][:_DESCRIPTION_TEXT_LIMIT]
     return detail
@@ -985,7 +988,11 @@ class LibrusSubjectGradesSensor(LibrusBaseEntity, SensorEntity):
             "average": average,
             "average_percent": _grade_average_percent(grades),
             "librus_average": _librus_average(self._data(), self._subject),
-            "latest_grade": latest,
+            "latest_grade": (
+                {**_grade_detail(latest), "semester": latest.get("semester"), "type": latest.get("type")}
+                if latest
+                else None
+            ),
             "has_new_grades": any(g["is_recent"] for g in grades),
         }
 

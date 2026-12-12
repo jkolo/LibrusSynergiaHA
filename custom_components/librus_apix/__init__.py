@@ -302,31 +302,33 @@ _DESC_KEYS = (
     "Data", "Nauczyciel", "Dodał", "Kategoria", "Poprawa oceny", "Komentarz",
     "Licz do średniej", "Waga",
 )
-# Klucz po spacji to zwykly tekst ("odpowiedz Data: wczoraj"), a po innym
-# znaku — to linia sklejona przez librus-apix (`<br/>` usuwane bez separatora:
-# "Licz do średniej: takWaga: 2").
+# Klucze, ktore zawsze zaczynaja linie tooltipu — rozpoznajemy je takze po
+# spacji ("Dodał: Nowak Anna Komentarz: abc" po sklejeniu `<br/>`).
+_LINE_START_KEYS = ("Komentarz", "Poprawa oceny", "Licz do średniej", "Waga", "Dodał")
+# Pozostale klucze po spacji to zwykly tekst ("odpowiedz Data: wczoraj");
+# po innym znaku — linia sklejona przez librus-apix (`<br/>` usuwane bez
+# separatora: "Licz do średniej: takWaga: 2").
 _DESC_KEY_RE = re.compile(
-    r"(?<![ \t])("
+    r"(?:(?<![ \t])("
     + "|".join(re.escape(k) for k in sorted(_DESC_KEYS, key=len, reverse=True))
-    + r"):[ \t]*"
+    + r")|("
+    + "|".join(re.escape(k) for k in sorted(_LINE_START_KEYS, key=len, reverse=True))
+    + r")):[ \t]*"
 )
 
 
 def _split_desc(desc: str) -> list[tuple[str, str]]:
     """Pary (klucz, wartosc) z opisu oceny, w kolejnosci wystapienia.
 
-    Wartosc trwa do nastepnego klucza (takze sklejonego). "Komentarz" jest
-    zawsze ostatni i moze byc wieloliniowy — bierze reszte tekstu.
+    Wartosc trwa do nastepnego znanego klucza (takze sklejonego), wiec
+    wieloliniowy komentarz zachowuje kontynuacje, a "Poprawa oceny" po
+    "Komentarz" nie ginie.
     """
     matches = list(_DESC_KEY_RE.finditer(desc))
     pairs: list[tuple[str, str]] = []
     for index, match in enumerate(matches):
-        key = match.group(1)
-        if key == "Komentarz":
-            pairs.append((key, desc[match.end():].strip()))
-            break
         end = matches[index + 1].start() if index + 1 < len(matches) else len(desc)
-        pairs.append((key, desc[match.end():end].strip()))
+        pairs.append((match.group(1) or match.group(2), desc[match.end():end].strip()))
     return pairs
 
 
@@ -438,10 +440,15 @@ def _parse_point_grades(html: str) -> list[dict[str, Any]]:
                 continue
             for link in cells[index].select("span.grade-box > a"):
                 attrs: dict[str, str] = {}
+                last_key = ""
                 for part in _BR_RE.split(html_lib.unescape(link.get("title", ""))):
                     if ": " in part:
-                        key, value = part.split(": ", 1)
-                        attrs[key.strip()] = value.strip()
+                        last_key, value = part.split(": ", 1)
+                        last_key = last_key.strip()
+                        attrs[last_key] = value.strip()
+                    elif last_key and part.strip():
+                        # Kontynuacja wieloliniowej wartosci (np. komentarza).
+                        attrs[last_key] += "\n" + part.strip()
                 category = attrs.get("Kategoria", "")
                 max_points = None
                 if match := _POINT_MAX_RE.search(category):
@@ -488,17 +495,37 @@ def _grade_identity(grade: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def _normalise_category(category: str) -> str:
+    return " ".join(str(category or "").split()).casefold()
+
+
+def _same_grade_in_both_sources(library: dict[str, Any], point: dict[str, Any]) -> bool:
+    """Czy wpis z biblioteki to ta sama ocena co punktowa (a nie zwykla "5" z tego samego dnia).
+
+    Tak, gdy kategoria z biblioteki niesie zakres punktow ("kartkowka (0-20)")
+    albo po jego usunieciu jest ta sama kategoria co przy ocenie punktowej.
+    """
+    category = str(library.get("category") or "")
+    if POINT_RANGE_RE.search(category):
+        return True
+    return _normalise_category(POINT_RANGE_RE.sub("", category)) == _normalise_category(
+        point.get("category", "")
+    )
+
+
 def _merge_point_grades(
     library_grades: list[dict[str, Any]],
     point_grades: list[dict[str, Any]],
     semester: int,
 ) -> list[dict[str, Any]]:
-    """Dolacz oceny punktowe z bieżącego semestru do ocen z biblioteki.
+    """Dolacz oceny punktowe z biezacego semestru do ocen z biblioteki.
 
     Biblioteka bywa zwraca te same oceny z kategoria "kartkowka (0-100)"
     (porty forka #49) — wtedy wygrywa wersja punktowa (skala, procent), a
     wpis z biblioteki jest zastepowany, po jednym na kazda ocene punktowa.
-    Prawdziwe powtorzenia ocen z biblioteki zostaja.
+    Zastepujemy tylko wpis tej samej kategorii (patrz
+    `_same_grade_in_both_sources`); zwykla ocena o takim samym tekscie i
+    dacie, ale z inna kategoria, zostaje. Powtorzenia z biblioteki zostaja.
     """
     merged = list(library_grades)
     positions: dict[tuple[str, str, str], list[int]] = {}
@@ -507,12 +534,38 @@ def _merge_point_grades(
     for point in point_grades:
         if point.get("semester") != semester:
             continue
-        indexes = positions.get(_grade_identity(point))
-        if indexes:
-            merged[indexes.pop(0)] = point
-        else:
+        candidates = positions.get(_grade_identity(point), [])
+        target = next(
+            (i for i in candidates if _same_grade_in_both_sources(merged[i], point)), None
+        )
+        if target is None:
             merged.append(point)
+        else:
+            candidates.remove(target)
+            merged[target] = point
     return merged
+
+
+def _grades_semester(
+    numeric: Any, descriptive: Any, averages: dict[str, dict[str, float | None]],
+    point_grades: list[dict[str, Any]], fallback: int,
+) -> int:
+    """Biezacy semestr: dane Librusa przed regula miesiecy.
+
+    Jesli w biezacym roku szkolnym sa juz oceny semestru 2 (albo niepusta
+    srednia semestru 2), to semestr 2, nawet w styczniu; inaczej `fallback`
+    (regula miesiecy: wrzesien-styczen = 1).
+    """
+    for groups in (numeric, descriptive):
+        for by_subject in groups:
+            for entries in by_subject.values():
+                if any(getattr(entry, "semester", None) == 2 for entry in entries):
+                    return 2
+    if any(point.get("semester") == 2 for point in point_grades):
+        return 2
+    if any(periods.get("2") is not None for periods in averages.values()):
+        return 2
+    return fallback
 
 
 def _behavior_points(text: str) -> int | float | None:
@@ -937,6 +990,8 @@ class LibrusApiClient:
         self._grades_module_missing = False
         # Zachowanie z ostatniego pobrania strony ocen (async_get_behavior).
         self._behavior: dict[str, Any] | None = None
+        # Semestr ustalony przy ostatnim pobraniu ocen (None = oceny sie nie pobraly).
+        self._grades_semester: int | None = None
         # Srednie Librusa z tego samego pobrania (async_get_librus_averages).
         self._librus_avg: dict[str, dict[str, float | None]] | None = None
         # Szkola bez uwag w gateway API — ostrzegaj raz, potem debug.
@@ -1214,6 +1269,11 @@ class LibrusApiClient:
         behavior, self._behavior = self._behavior, None
         return behavior
 
+    @property
+    def grades_semester(self) -> int | None:
+        """Biezacy semestr ustalony z danych ostatniego pobrania ocen, albo None."""
+        return self._grades_semester
+
     async def async_get_librus_averages(
         self,
     ) -> dict[str, dict[str, float | None]] | None:
@@ -1227,10 +1287,11 @@ class LibrusApiClient:
 
     async def async_get_grades(self) -> list[dict[str, Any]] | None:
         """Get grades from Librus."""
-        current_sem = _current_semester()
-        _LOGGER.debug("Filtrowanie ocen dla semestru %d", current_sem)
+        month_semester = _current_semester()
         self._behavior = None
         self._librus_avg = None
+        self._grades_semester = None
+        self._partial.discard("grades")
 
         def _work(client: Client) -> list[dict[str, Any]]:
             # Zachowanie jest na tej samej stronie co oceny — zapamietaj HTML
@@ -1266,6 +1327,7 @@ class LibrusApiClient:
                     self._grades_module_missing = True
                 self._behavior = {}
                 self._librus_avg = {}
+                self._grades_semester = month_semester
                 return []
             finally:
                 client.post = orig_post
@@ -1280,8 +1342,17 @@ class LibrusApiClient:
             try:
                 point_grades = _parse_point_grades(pages[-1]) if pages else []
             except Exception:  # noqa: BLE001 — opcjonalne dane nie psuja ocen
+                # Oceny z biblioteki zostaja, ale cykl jest niepelny: koordynator
+                # nie seeduje "grades" i dokleja punktowe z poprzedniego cyklu.
                 _LOGGER.debug("Nie udało się odczytać ocen punktowych", exc_info=True)
+                self._partial.add("grades")
                 point_grades = []
+            current_sem = _grades_semester(
+                numeric_grades, descriptive_grades, self._librus_avg or {},
+                point_grades, month_semester,
+            )
+            self._grades_semester = current_sem
+            _LOGGER.debug("Filtrowanie ocen dla semestru %d", current_sem)
 
             all_grades: list[dict[str, Any]] = []
 
@@ -1347,8 +1418,8 @@ class LibrusApiClient:
                             "category": (
                                 parsed.get("Kategoria")
                                 or parsed.get("Obszar")
-                                or parsed.get("Obszar oceniania")
                                 or parsed.get("Umiejętność")
+                                or parsed.get("Obszar oceniania")
                                 or ""
                             ),
                             "description": "",

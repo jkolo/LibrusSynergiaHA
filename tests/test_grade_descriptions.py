@@ -55,11 +55,37 @@ def test_parse_desc_splits_glued_lines_on_keys():
     assert parsed["Komentarz"] == "abc"
 
 
-def test_parse_desc_multiline_comment_keeps_everything_after_key():
-    desc = "Ocena: 5\nPrzedmiot: x\nKategoria: a\nKomentarz: linia 1\nlinia 2\nData: nie klucz"
+def test_parse_desc_multiline_comment_keeps_continuation_lines():
+    desc = "Ocena: 5\nPrzedmiot: x\nKategoria: a\nKomentarz: linia 1\nlinia 2 z dwukropkiem: tak"
     parsed = _parse_descriptive_desc(desc)
     assert parsed["Kategoria"] == "a"
-    assert parsed["Komentarz"] == "linia 1\nlinia 2\nData: nie klucz"
+    assert parsed["Komentarz"] == "linia 1\nlinia 2 z dwukropkiem: tak"
+
+
+def test_comment_before_correction_does_not_swallow_it():
+    desc = "Ocena: 4\nPrzedmiot: x\nKomentarz: dobra praca\nPoprawa oceny: 2 (kartkówka)\n"
+    parsed = _parse_descriptive_desc(desc)
+    assert parsed["Komentarz"] == "dobra praca"
+    assert parsed["Poprawa oceny"] == "2 (kartkówka)"
+
+
+def test_comment_before_correction_glued():
+    desc = "Ocena: 4\nPrzedmiot: x\nKomentarz: dobra pracaPoprawa oceny: 2 (kartkówka)"
+    parsed = _parse_descriptive_desc(desc)
+    assert parsed["Komentarz"] == "dobra praca"
+    assert parsed["Poprawa oceny"] == "2 (kartkówka)"
+
+
+def test_glued_line_start_keys_split_even_after_a_trailing_space():
+    # `Dodał: Nowak Anna <br/>Komentarz: abc` -> biblioteka daje "Nowak Anna Komentarz: abc".
+    desc = "Ocena: 5\nPrzedmiot: x\nDodał: Nowak Anna Komentarz: abc"
+    parsed = _parse_descriptive_desc(desc)
+    assert parsed["Dodał"] == "Nowak Anna"
+    assert parsed["Komentarz"] == "abc"
+    desc = "Ocena: 5\nPrzedmiot: x\nNauczyciel: Jan Kowalski Licz do średniej: tak Waga: 2 Poprawa oceny: 1"
+    parsed = _parse_descriptive_desc(desc)
+    assert parsed["Nauczyciel"] == "Jan Kowalski"
+    assert (parsed["Licz do średniej"], parsed["Waga"], parsed["Poprawa oceny"]) == ("tak", "2", "1")
 
 
 def test_parse_desc_key_inside_prose_is_not_a_key():
@@ -191,13 +217,13 @@ from custom_components.librus_apix.sensor import _grade_details_view  # noqa: E4
 
 
 def test_grade_details_expose_description_text_truncated():
-    long_text = "x" * 500
     details = _grade_details_view([
-        {"grade": "T", "description_text": long_text, "comment": "k"},
+        {"grade": "T", "description_text": "x" * 500, "comment": "c" * 500, "title": "t" * 500},
         {"grade": "5"},
     ])
-    assert details[0]["description_text"] == "x" * 200
-    assert details[0]["comment"] == "k"
+    assert details[0]["description_text"] == "x" * 80
+    assert details[0]["comment"] == "c" * 200
+    assert details[0]["title"] == "t" * 200
     # Pole opcjonalne — bez opisu nie zajmuje miejsca w atrybutach (16 KB).
     assert "description_text" not in details[1]
 
@@ -231,3 +257,40 @@ async def test_coordinator_copies_description_text_and_comment(hass, mock_studen
     (stored,) = coordinator.data["grades_by_subject"]["matematyka"]
     assert stored["description_text"] == "Treść"
     assert stored["comment"] == "Komentarz"
+
+
+async def test_old_schema_skill_beats_area_assessed(hass, client):
+    desc = "Ocena: 4\nPrzedmiot: x\nObszar oceniania: Język\nUmiejętność: Czytanie\nKomentarz: ok"
+    (g,) = await _fetch_descriptive(client, [_descriptive("4", desc)])
+    assert g["category"] == "Czytanie"
+
+
+async def test_category_priority_kategoria_then_obszar_then_skill(hass, client):
+    desc = "Ocena: 4\nPrzedmiot: x\nKategoria: K\nObszar: O\nUmiejętność: U\nObszar oceniania: OO"
+    (g,) = await _fetch_descriptive(client, [_descriptive("4", desc)])
+    assert g["category"] == "K"
+    desc = "Ocena: 4\nPrzedmiot: x\nObszar: O\nUmiejętność: U"
+    (g,) = await _fetch_descriptive(client, [_descriptive("4", desc)])
+    assert g["category"] == "O"
+
+
+# --- 16 KB: latest_grade przez _grade_detail ---
+
+
+def test_subject_latest_grade_is_compact():
+    from custom_components.librus_apix.sensor import LibrusSubjectGradesSensor
+
+    coordinator = MagicMock()
+    coordinator.data = {"grades_by_subject": {"x": [{
+        "subject": "x", "grade": "T", "date": "2026-10-01", "is_recent": False,
+        "description_text": "d" * 900, "comment": "c" * 900, "title": "t" * 900,
+        "category": "k", "teacher": "t", "semester": 1, "type": "numeric",
+    }]}}
+    latest = LibrusSubjectGradesSensor(
+        coordinator, "x", MagicMock(entry_id="e")
+    ).extra_state_attributes["latest_grade"]
+    assert len(latest["description_text"]) == 80
+    assert len(latest["comment"]) == 200
+    assert len(latest["title"]) == 200
+    assert latest["semester"] == 1
+    assert latest["type"] == "numeric"

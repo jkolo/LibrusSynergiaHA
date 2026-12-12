@@ -7,7 +7,7 @@ HTML wierszy oparty na fragmencie z issue #22 forka procaktomasz/LibrusSynergiaH
 from __future__ import annotations
 
 from collections import defaultdict
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -106,10 +106,10 @@ def _lib(subject, grade, date, category="Sprawdzian"):
             "type": "numeric", "semester": 1}
 
 
-def _pt(subject, grade, date, category="Kartkówka", percent=None, max_points=None, semester=1):
+def _pt(subject, grade, date, category="Sprawdzian", percent=None, max_points=None, semester=1):
     return {"subject": subject, "grade": grade, "date": date, "category": category,
             "type": "points", "percent": percent, "max_points": max_points,
-            "semester": semester, "counts": True}
+            "semester": semester, "counts": True, "teacher": "t"}
 
 
 def test_point_grade_replaces_library_duplicate():
@@ -143,6 +143,44 @@ def test_three_points_against_two_library_copies_adds_the_extra():
     library = [_lib("fizyka", "100", "2026-10-20")] * 2
     point = _pt("fizyka", "100", "2026-10-20")
     assert len(_merge_point_grades(library, [dict(point)] * 3, 1)) == 3
+
+
+def test_regular_grade_with_same_text_and_day_is_not_replaced_by_a_point_grade():
+    """Zwykle "5" i punktowe "5" tego samego dnia (inne kategorie) to dwie oceny."""
+    library = [_lib("fizyka", "5", "2026-10-20", "sprawdzian")]
+    points = [_pt("fizyka", "5", "2026-10-20", "Aktywność", 5.0, 100)]
+    merged = _merge_point_grades(library, points, 1)
+    assert [g["type"] for g in merged] == ["numeric", "points"]
+
+
+def test_library_entry_with_point_range_in_category_is_replaced_whatever_the_name():
+    library = [_lib("fizyka", "14", "2026-10-19", "Kartkówka (0-20)")]
+    points = [_pt("fizyka", "14", "2026-10-19", "kartkówka", 70.0, 20)]
+    assert [g["type"] for g in _merge_point_grades(library, points, 1)] == ["points"]
+
+
+def test_only_the_compatible_library_copy_is_replaced():
+    library = [
+        _lib("fizyka", "5", "2026-10-20", "sprawdzian"),
+        _lib("fizyka", "5", "2026-10-20", "Aktywność (0-10)"),
+    ]
+    points = [_pt("fizyka", "5", "2026-10-20", "Aktywność", 50.0, 10)]
+    merged = _merge_point_grades(library, points, 1)
+    assert [(g["type"], g["category"]) for g in merged] == [
+        ("numeric", "sprawdzian"), ("points", "Aktywność")
+    ]
+
+
+def test_multiline_point_comment_keeps_continuation_lines():
+    row = (
+        '<tr class="line0"><td class="center micro screen-only"><img id="przedmioty_OP_1_node"></td>'
+        "<td>Fizyka</td><td>"
+        + _a("Aktywność (0-100)", "2026-09-21 (pon.)", 1, "90",
+             "&lt;br&gt;Komentarz: pierwsza linia&lt;br&gt;druga linia&lt;br&gt;trzecia linia")
+        + "</td></tr>"
+    )
+    (grade,) = _parse_point_grades(_strona(row))
+    assert grade["comment"] == "pierwsza linia\ndruga linia\ntrzecia linia"
 
 
 def test_identical_library_grades_are_kept():
@@ -179,7 +217,7 @@ def _fake_get_grades(client, sort_by):
 
 
 async def test_fetch_reads_point_grades_from_captured_html(hass, client):
-    client._client.post.return_value = MagicMock(text=_strona(WIERSZ_WF, WIERSZ_SKALA_20_II_OKRES))
+    client._client.post.return_value = MagicMock(text=_strona(WIERSZ_WF))
     with patch("custom_components.librus_apix.get_grades", side_effect=_fake_get_grades), patch(
         "custom_components.librus_apix._current_semester", return_value=1
     ):
@@ -190,12 +228,23 @@ async def test_fetch_reads_point_grades_from_captured_html(hass, client):
     assert grades[0]["subject"] == "wychowanie fizyczne"
 
 
-async def test_broken_point_section_does_not_break_grades(hass, client):
+async def test_broken_point_section_does_not_break_grades_and_marks_them_partial(hass, client):
     client._client.post.return_value = MagicMock(text=_strona(WIERSZ_WF))
     with patch("custom_components.librus_apix.get_grades", side_effect=_fake_get_grades), patch(
         "custom_components.librus_apix._parse_point_grades", side_effect=RuntimeError("boom")
     ):
         assert await client.async_get_grades() == []
+    assert client.take_partial() == {"grades"}
+
+
+async def test_successful_fetch_clears_the_partial_grades_flag(hass, client):
+    client._partial.add("grades")
+    client._client.post.return_value = MagicMock(text=_strona(WIERSZ_WF))
+    with patch("custom_components.librus_apix.get_grades", side_effect=_fake_get_grades), patch(
+        "custom_components.librus_apix._current_semester", return_value=1
+    ):
+        await client.async_get_grades()
+    assert "grades" not in client.take_partial()
 
 
 # --- srednia z ocen punktowych ---
@@ -236,3 +285,70 @@ async def test_cache_from_before_point_grades_seeds_without_new_grade_events(
         await coordinator.async_refresh()
     emit.assert_not_called()
     assert "grades" in coordinator._seeded
+
+
+# --- koordynator: czesciowe oceny (blad sekcji punktowej) ---
+
+
+@pytest.fixture
+def coord_client(mock_student_info):
+    c = MagicMock()
+    c.username = "u"
+    c.async_authenticate = AsyncMock(return_value=True)
+    c.async_get_student_information = AsyncMock(return_value=mock_student_info)
+    c.async_get_grades = AsyncMock(return_value=[_pt("fizyka", "100", "2026-10-20", percent=100.0, max_points=100)])
+    for name in (
+        "messages", "schedule_events", "timetable_events", "attendance", "homework",
+        "notes", "completed_lessons", "announcements",
+    ):
+        setattr(c, f"async_get_{name}", AsyncMock(return_value=[]))
+    c.async_get_behavior = AsyncMock(return_value={})
+    c.async_get_librus_averages = AsyncMock(return_value={})
+    c.async_get_attendance_stats = AsyncMock(return_value=None)
+    c.take_partial = MagicMock(return_value=set())
+    return c
+
+
+async def test_partial_grades_keep_previous_point_grades_and_are_not_seeded(hass, coord_client):
+    from custom_components.librus_apix.coordinator import LibrusDataUpdateCoordinator
+
+    coordinator = LibrusDataUpdateCoordinator(hass, coord_client)
+    await coordinator.async_refresh()
+    assert "grades" in coordinator._seeded
+    coordinator._seeded.discard("grades")  # symuluj cykl, w ktorym "grades" nie bylo jeszcze zapamietane
+
+    # Teraz sekcja punktowa sie nie sparsowala: tylko oceny z biblioteki + znacznik partial.
+    coord_client.async_get_grades = AsyncMock(return_value=[_lib("fizyka", "5", "2026-10-21") | {"teacher": "t", "category": "k"}])
+    coord_client.take_partial = MagicMock(return_value={"grades"})
+    await coordinator.async_refresh()
+    kept = [g["type"] for g in coordinator.data["grades"]]
+    assert sorted(kept) == ["numeric", "points"]
+    assert "grades" not in coordinator._seeded
+
+
+# --- payload new_grade ---
+
+
+def test_new_grade_payload_has_percent_type_and_max_points(hass):
+    from custom_components.librus_apix.coordinator import (
+        EVENT_KEY_NEW_GRADE,
+        LibrusDataUpdateCoordinator,
+    )
+
+    coordinator = LibrusDataUpdateCoordinator(hass, MagicMock())
+    grade = _pt("fizyka", "14", "2026-10-20", percent=70.0, max_points=20) | {"teacher": "t", "category": "k"}
+    coordinator._emit_grades([grade])
+    payload = coordinator._pending_events[EVENT_KEY_NEW_GRADE]
+    assert payload["percent"] == 70.0
+    assert payload["type"] == "points"
+    assert payload["max_points"] == 20
+
+
+def test_grade_details_expose_max_points_when_set():
+    from custom_components.librus_apix.sensor import _grade_details_view
+
+    details = _grade_details_view([
+        {"grade": "14", "percent": 70.0, "max_points": 20}, {"grade": "5"},
+    ])
+    assert details[0]["max_points"] == 20
+    assert "max_points" not in details[1]
