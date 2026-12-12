@@ -361,25 +361,22 @@ class TestScheduleSensor:
         assert attrs["exams_in_14_days"] == 3
         assert attrs["exams_total"] == 4
 
-    def test_attrs_fit_recorder_limit(self):
-        """HA recorder odrzuca atrybuty > 16 KB — 60 wpisów z długim opisem."""
-        import json
-
+    def test_events_list_is_complete_with_clipped_description(self):
+        """`events` jest poza recorderem — pelna lista, opis skrocony."""
         data = {"schedule": [
             _sched(description="x" * 200, teacher="Jan Kowalski")
             for _ in range(60)
         ]}
         attrs = _attrs_schedule(data)
-        size = len(json.dumps(attrs, ensure_ascii=False).encode())
-        assert size < 16_000
-        # Liczniki zawsze liczą całość, lista jest przycięta z flagą.
         assert attrs["count"] == 60
-        assert attrs["events_truncated"] is True
-        assert 0 < len(attrs["events"]) < 60
+        assert attrs["events_truncated"] is False
+        assert len(attrs["events"]) == 60
+        assert all(len(e["description"]) <= 150 for e in attrs["events"])
 
-    def test_exams_and_readings_survive_truncation(self):
-        """Produkcja: ~20 dziennych wpisów „wakat matematyka” przed
-        sprawdzianem — przycinanie od końca wypchnęłoby go z listy."""
+    def test_exams_and_readings_survive_safety_net(self, monkeypatch):
+        """Siatka bezpieczenstwa przycina od najmniej waznych: sprawdziany
+        i lektury zostaja, wynik jest po dacie."""
+        monkeypatch.setattr("custom_components.librus_apix.sensor._LIST_SAFETY_BUDGET", 12_000)
         filler = [
             _sched(event_type="teacher_absence",
                    is_exam=False, description="x" * 140, days_until=d)
@@ -434,19 +431,16 @@ class TestHomeworkSensor:
         assert "content" not in attrs["homework"][0]
         assert attrs["content_truncated"] is False
 
-    def test_content_dropped_when_attributes_would_exceed_budget(self):
-        import json as _json
-
+    def test_every_item_keeps_clipped_content(self):
         items = [
             {**_hw(), "content": "z" * 400, "href": str(i), "source": "gateway"}
             for i in range(40)
         ]
         attrs = _attrs_homework({"homework": items})
-        assert len(attrs["homework"]) == 40  # lista zostaje w calosci
-        assert len(_json.dumps(attrs, ensure_ascii=False).encode()) < 16384
-        assert attrs["content_truncated"] is True
-        assert any("content" not in h for h in attrs["homework"])
-        assert "content" in attrs["homework"][0]  # najblizsze maja tresc
+        assert len(attrs["homework"]) == 40
+        assert attrs["content_truncated"] is True  # tresc przycieta do 300
+        assert all(len(h["content"]) == 300 for h in attrs["homework"])
+        assert attrs["homework_truncated"] is False
 
     def test_past_due_filtered_and_windows_follow_midnight(self, freezer):
         data = {"homework": [_hw(days_until=-1), _hw(days_until=2), _hw(days_until=9)]}
@@ -504,13 +498,12 @@ class TestNotesSensor:
         assert attrs["latest"]["id"] == 3
         assert [n["id"] for n in attrs["notes"]] == [3, 2, 1]
 
-    def test_attrs_are_bounded_for_recorder(self):
+    def test_all_notes_kept_with_clipped_text(self):
         data = {"notes": [_note(i % 28 + 1, "negative", "x" * 1000) for i in range(60)]}
         attrs = _attrs_notes(data)
-        assert len(attrs["notes"]) == 20
-        assert attrs["notes_truncated"] is True
+        assert len(attrs["notes"]) == 60
+        assert attrs["notes_truncated"] is False
         assert len(attrs["notes"][0]["text"]) == 300
-        assert len(json.dumps(attrs, ensure_ascii=False).encode()) < 16_000
 
     def test_empty(self):
         attrs = _attrs_notes({})
@@ -630,8 +623,8 @@ class TestAttrsAbsences:
         assert first["is_unjustified"] is True
 
 
-    def test_long_school_year_fits_recorder_limit(self):
-        """Produkcja: 63 nieobecności dawały 26,5 KB > 16 KB recordera."""
+    def test_long_school_year_keeps_every_entry(self):
+        """Listy nieobecnosci sa poza recorderem — pelne, najnowsze na koncu."""
         entries = [
             {
                 "date": f"2026-{m:02d}-{d:02d}", "subject": "edukacja wczesnoszkolna",
@@ -651,12 +644,11 @@ class TestAttrsAbsences:
         attrs = _attrs_absences({"attendance": entries})
 
         assert attrs["total_absences"] == 168  # liczniki dalej z całości
-        assert attrs["absences_truncated"] is True
-        assert len(attrs["absences"]) == 30
-        # Zostają najnowsze, w kolejności chronologicznej.
-        assert attrs["absences"][-1]["date"] == "2026-11-28"
+        assert attrs["absences_truncated"] is False
+        assert len(attrs["absences"]) == 168
+        assert len(attrs["lates"]) == 28
+        assert attrs["absences"][-1]["date"] == "2026-11-28"  # chronologicznie
         assert len(attrs["absence_dates"]) == 168
-        assert len(json.dumps(attrs, ensure_ascii=False).encode()) < 16_000
 
 
 # ---------------------------------------------------------------------------

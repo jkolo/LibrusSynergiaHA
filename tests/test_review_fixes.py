@@ -95,6 +95,16 @@ async def test_announcements_are_queued_oldest_first(hass, fake_client, set_now)
     ]
 
 
+async def test_announcement_event_description_is_shortened(hass, fake_client, set_now):
+    coordinator = await _setup(hass, fake_client, set_now)
+    fake_client.async_get_announcements = AsyncMock(return_value=[
+        {"title": "dlugie", "author": "", "description": "x" * 5000, "date": "2026-10-02"},
+    ])
+    await _refresh(hass, coordinator)
+    (item,) = coordinator.consume_pending_events("new_announcement")
+    assert len(item["description"]) == 500
+
+
 # --- 4: miesiac wchodzacy w horyzont -----------------------------------------
 
 

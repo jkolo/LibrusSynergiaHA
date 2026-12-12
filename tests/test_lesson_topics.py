@@ -247,14 +247,13 @@ def test_sensor_counts_today_and_latest_topic_per_subject() -> None:
     assert len(attrs["lessons"]) == 3
 
 
-def test_sensor_attrs_fit_recorder_budget() -> None:
-    import json
-
+def test_sensor_attrs_keep_every_lesson_with_clipped_topic() -> None:
     topics = [dict(TOPIC, topic="x" * 400, lesson_number=n) for n in range(60)]
     attrs = _attrs_lesson_topics({"lesson_topics": topics})
 
-    assert len(json.dumps(attrs, ensure_ascii=False).encode()) < 14_000
-    assert attrs["lessons_truncated"] is True
+    assert len(attrs["lessons"]) == 60  # pelna lista; lessons jest poza recorderem
+    assert attrs["lessons_truncated"] is False
+    assert all(len(l["topic"]) <= 200 for l in attrs["lessons"])
 
 
 def test_calendar_description_has_topic() -> None:
