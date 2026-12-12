@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { daysUntilLabel, shortWeekday, examLabel, pickExams, pickReadings, urgency } from "./schedule-view.js";
+import {
+  daysUntilLabel, shortWeekday, examLabel, noticeIcon, noticeLabel, pickExams, pickNotices, pickReadings,
+  urgency,
+} from "./schedule-view.js";
 import type { HassScheduleEvent } from "./types.js";
 
 function ev(over: Partial<HassScheduleEvent>): HassScheduleEvent {
@@ -76,5 +79,38 @@ describe("shortWeekday", () => {
     expect(shortWeekday("sobota")).toBe("sob");
     expect(shortWeekday("niedziela")).toBe("nd");
     expect(shortWeekday("")).toBe("");
+  });
+});
+
+describe("notices", () => {
+  it("gives every new type its own icon and label", () => {
+    expect([noticeIcon("cancelled"), noticeLabel("cancelled")]).toEqual(["❌", "Odwołane"]);
+    expect([noticeIcon("substitution"), noticeLabel("substitution")]).toEqual(["🔄", "Zastępstwo"]);
+    expect([noticeIcon("lesson_shift"), noticeLabel("lesson_shift")]).toEqual(["↔️", "Przesunięcie"]);
+    expect([noticeIcon("trip"), noticeLabel("trip")]).toEqual(["🚌", "Wycieczka"]);
+    expect([noticeIcon("parent_meeting"), noticeLabel("parent_meeting")]).toEqual(["👪", "Zebranie"]);
+  });
+
+  it("falls back to a neutral pin for unknown types", () => {
+    expect([noticeIcon("zzz"), noticeLabel("zzz")]).toEqual(["📌", "Wydarzenie"]);
+  });
+
+  it("picks only the new types, soonest first, past ones dropped", () => {
+    const events = [
+      ev({ event_type: "trip", is_exam: false, date: "2026-10-25", days_until: 12 }),
+      ev({ event_type: "cancelled", is_exam: false, date: "2026-10-14", days_until: 1 }),
+      ev({ event_type: "cancelled", is_exam: false, date: "2026-10-01", days_until: -12 }),
+      ev({ event_type: "exam" }),
+      ev({ event_type: "reading", is_exam: false }),
+      ev({ event_type: "day_off", is_exam: false, is_day_off: true }),
+      ev({ event_type: "other", is_exam: false }),
+    ];
+    expect(pickNotices(events).map(e => e.event_type)).toEqual(["cancelled", "trip"]);
+  });
+
+  it("does not count a cancelled quiz as an exam", () => {
+    const cancelled = ev({ event_type: "cancelled", is_exam: false });
+    expect(pickExams([cancelled])).toEqual([]);
+    expect(pickNotices([cancelled])).toHaveLength(1);
   });
 });

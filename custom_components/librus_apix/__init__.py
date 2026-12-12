@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date as _date, datetime as _dt, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypeVar
 
 import uuid
@@ -35,6 +36,7 @@ from librus_apix.client import Client, Token, new_client
 from librus_apix.exceptions import (
     AuthorizationError,
     MaintananceError,
+    ParseError,
     TokenError,
     TokenKeyError,
 )
@@ -65,6 +67,9 @@ from .const import (
 from .coordinator import LibrusDataUpdateCoordinator
 from .grade_values import POINT_RANGE_RE, parse_grade_value
 from .humanize import build_headers, pick_user_agent
+from .schedule_parser import clean_details, parse_month, substitution_subject
+from .schedule_types import EXAM_TYPES, classify_event, is_day_off_type
+from .timetable_parser import parse_week, week_param
 
 T = TypeVar("T")
 
@@ -95,12 +100,53 @@ def _parse_librus_date(text: str) -> _date | None:
     return None
 
 
-_PL_ASCII = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
+def _fetch_schedule_month(
+    client: Client, month: str, year: str
+) -> tuple[dict[int, list[Any]], bool]:
+    """Terminarz miesiaca: wlasny parser, a przy jego bledzie parsowania biblioteka.
+
+    Zasady jak w `_fetch_timetable_week`. Zwraca `(dzien -> wpisy, fallback_used)`.
+    """
+    response = client.post(client.SCHEDULE_URL, data={"rok": year, "miesiac": month})
+    try:
+        return parse_month(response.text), False
+    except (ParseError, ValueError) as err:
+        _LOGGER.warning(
+            "Schedule parser failed for %s/%s (%s) — using librus-apix",
+            month, year, err,
+        )
+    # Ta sama odpowiedz trafia do biblioteki — bez drugiego zapytania do Librusa.
+    replay = SimpleNamespace(
+        SCHEDULE_URL=client.SCHEDULE_URL, post=lambda *_a, **_k: response
+    )
+    return get_schedule(replay, month, year, False), True
 
 
-def _fold_pl(text: str) -> str:
-    """Lowercase + polskie znaki na ASCII ("Kartkówka" -> "kartkowka")."""
-    return (text or "").translate(_PL_ASCII).lower()
+def _fetch_timetable_week(
+    client: Client, monday: _dt
+) -> tuple[list[list[Any]], bool]:
+    """Plan tygodnia: wlasny parser, a przy jego bledzie parsowania biblioteka.
+
+    Zapytanie jest poza `try`: bledy sieci (czesto podklasy `ValueError`) i
+    `TokenError` ida normalna sciezka. Zwraca `(tydzien, fallback_used)`;
+    wynik z biblioteki ma gorsza jakosc (sklejone przesuniecia), wiec cykl z
+    `fallback_used` nie wysyla zdarzen o planie.
+    """
+    response = client.post(
+        client.TIMETABLE_URL, data={"tydzien": week_param(monday)}
+    )
+    try:
+        return parse_week(response.text), False
+    except (ParseError, ValueError) as err:
+        _LOGGER.warning(
+            "Timetable parser failed for week of %s (%s) — using librus-apix",
+            monday.date(), err,
+        )
+    # Ta sama odpowiedz trafia do biblioteki — bez drugiego zapytania do Librusa.
+    replay = SimpleNamespace(
+        TIMETABLE_URL=client.TIMETABLE_URL, post=lambda *_a, **_k: response
+    )
+    return get_timetable(replay, monday), True
 
 
 # Polskie nazwy dni tygodnia (date.weekday(): 0 = poniedzialek) — stala
@@ -985,6 +1031,10 @@ class LibrusApiClient:
         self._login_skipped = False
         # Sekcje (np. "schedule"), ktorych ostatnie pobranie bylo czesciowe.
         self._partial: set[str] = set()
+        # Sekcje, ktorych ostatnie pobranie przeszlo przez parser z biblioteki
+        # (`fallback_used`): dane sa, ale zdarzen z tego cyklu nie wysylamy —
+        # sklejone wpisy wygladalyby jak nowe. Trafiaja tez do `_partial`.
+        self._fallback_used: set[str] = set()
         self._rng = rng or random.Random()
         # Konto bez modulu ocen (LukMaverick/LibrusSynergiaHA#10) — loguj raz.
         self._grades_module_missing = False
@@ -1054,6 +1104,11 @@ class LibrusApiClient:
         """Sekcje z czesciowym pobraniem od ostatniego odbioru (czysci)."""
         partial, self._partial = self._partial, set()
         return partial
+
+    def take_fallback(self) -> set[str]:
+        """Sekcje pobrane parserem z biblioteki od ostatniego odbioru (czysci)."""
+        used, self._fallback_used = self._fallback_used, set()
+        return used
 
     def take_login_skipped(self) -> bool:
         """Czy od ostatniego odbioru jakis fetcher pominieto przez logowanie/przerwe."""
@@ -1498,19 +1553,6 @@ class LibrusApiClient:
         """
         today = _date.today()
 
-        # Slowa kluczowe wykluczajace - jesli wystapia, event jest klasyfikowany
-        # jako dzien_wolny (Librus pokazuje "Egzamin osmoklasisty - dzien wolny"
-        # jako event, ale to dzien wolny od zajec, nie sprawdzian).
-        # Haystack jest znormalizowany przez _fold_pl, wiec slowa kluczowe
-        # sa ASCII ("kartkowka" lapie tez "Kartkówka").
-        exclude_keywords = (
-            "dzien wolny",
-            "wolne od zaj",
-            "wolny od zaj",
-        )
-        # href zawierajacy "wolne" wskazuje na dzien wolny w terminarzu Librusa
-        exclude_href_fragments = ("szczegoly_wolne", "wolne")
-
         # Pobierz schedule dla biezacego + nastepnych miesiecy
         month_year_pairs: list[tuple[int, int]] = []
         for offset in range(months_ahead):
@@ -1520,6 +1562,7 @@ class LibrusApiClient:
 
         def _work(client: Client) -> list[dict[str, Any]]:
             self._partial.discard("schedule")
+            self._fallback_used.discard("schedule")
             events_raw: list[tuple[int, int, int, Any]] = []
             failed_months: list[tuple[int, int]] = []
             for idx, (month, year) in enumerate(month_year_pairs):
@@ -1528,7 +1571,9 @@ class LibrusApiClient:
                     # — sync sleep is fine, we run inside run_in_executor.
                     time.sleep(self._rng.uniform(0.5, 3.0))
                 try:
-                    result = get_schedule(client, str(month), str(year), False)
+                    result, used_fallback = _fetch_schedule_month(
+                        client, str(month), str(year)
+                    )
                 except TokenError:
                     raise  # bubble up to _with_retry for re-auth
                 except Exception as ex:
@@ -1537,6 +1582,8 @@ class LibrusApiClient:
                     )
                     failed_months.append((month, year))
                     continue
+                if used_fallback:
+                    self._fallback_used.add("schedule")
                 # result: DefaultDict[int, List[Event]] — klucz = dzien miesiaca
                 for day_num, day_events in result.items():
                     for event in day_events:
@@ -1552,60 +1599,28 @@ class LibrusApiClient:
                 if event_date < today:
                     continue  # przeszle pomijamy
 
-                title = _fold_pl(event.title)
-                subject = event.subject or ""
-                # event.data to dict - moze zawierac szczegoly (Kategoria, Typ)
-                data_dict = event.data if isinstance(event.data, dict) else {}
-                category_str = _fold_pl(str(data_dict.get("Kategoria", "")))
-                type_str = _fold_pl(str(data_dict.get("Typ", "")))
-                haystack = f"{title} {category_str} {type_str}"
-                href_lower = (event.href or "").lower()
-
-                # Nieobecnosc nauczyciela ("Nieobecność:" / "Nauczyciel: X")
-                # Librus linkuje jak dzien wolny (szczegoly_wolne), ale uczen
-                # ma zajecia (zastepstwo/odwolana lekcja) — to nie dzien wolny.
-                is_teacher_absence = _fold_pl(subject).startswith("nieobecnosc")
-                is_day_off = not is_teacher_absence and (
-                    any(ex in haystack for ex in exclude_keywords)
-                    or any(frag in href_lower for frag in exclude_href_fragments)
+                # Zastepstwo: przedmiot z konca tytulu (takze po sciezce awaryjnej).
+                subject = substitution_subject(event.subject, event.title)
+                # Szczegoly tooltipu bez "unknown", z wieloliniowym Opis.
+                data_dict = clean_details(event.data)
+                # Kody angielskie; calendar.py mapuje je na polskie tagi w summary.
+                event_type = classify_event(
+                    title=event.title or "",
+                    subject=subject,
+                    category=str(data_dict.get("Kategoria", "")),
+                    type_=str(data_dict.get("Typ", "")),
+                    description=str(data_dict.get("Opis", "")),
+                    href=event.href or "",
                 )
-                # Machine-readable classification for calendar tagging.
-                # Values are English codes; calendar.py maps them to Polish
-                # display tags (SPRAWDZIAN, KARTKOWKA, ...) in summaries.
-                if is_teacher_absence:
-                    event_type = "teacher_absence"
-                elif is_day_off:
-                    event_type = "day_off"
-                elif "sprawdzian" in haystack:
-                    event_type = "exam"
-                elif "kartkow" in haystack:
-                    event_type = "quiz"
-                elif "praca klasowa" in haystack:
-                    event_type = "class_test"
-                elif "praca kontrolna" in haystack:
-                    event_type = "assessment"
-                elif "wypracowanie klasowe" in haystack:
-                    event_type = "essay_test"
-                elif "test " in haystack:
-                    event_type = "test"
-                elif "lektur" in f"{haystack} {_fold_pl(str(data_dict.get('Opis', '')))}":
-                    # Lektury nie maja kategorii w Librusie — wpis "Inne." z
-                    # opisem "Lektury - ...". Opis sprawdzamy tylko tutaj (po
-                    # sprawdzianach), zeby "Sprawdzian z lektury" zostal exam.
-                    event_type = "reading"
-                else:
-                    event_type = "other"
-                is_exam = event_type in (
-                    "exam", "quiz", "class_test", "assessment", "essay_test", "test",
-                )
+                is_day_off = is_day_off_type(event_type)
+                is_exam = event_type in EXAM_TYPES
 
                 if only_exams and not is_exam:
                     continue
 
-                # librus-apix wstawia literal "unknown" gdy tooltip nie ma pola.
+                # Opis jest w `description`; w `details` nie trzymamy go drugi raz.
                 details = {
-                    k: v for k, v in data_dict.items()
-                    if v and v != "unknown"
+                    k: v for k, v in data_dict.items() if v and k != "Opis"
                 }
 
                 days_until = (event_date - today).days
@@ -1615,10 +1630,12 @@ class LibrusApiClient:
                     "category": data_dict.get("Kategoria") or data_dict.get("Typ") or "",
                     "date": event_date.isoformat(),
                     "hour": event.hour or "",
+                    "hour_to": getattr(event, "hour_to", "") or "",
+                    "link": getattr(event, "link", "") or "",
                     "day_label": event.day or "",
                     "weekday": _WEEKDAYS_PL[event_date.weekday()],
-                    "description": details.get("Opis", ""),
-                    "teacher": details.get("Nauczyciel", ""),
+                    "description": data_dict.get("Opis", ""),
+                    "teacher": data_dict.get("Nauczyciel", ""),
                     "details": details,
                     "lesson_number": event.number,
                     "href": event.href or "",
@@ -1630,7 +1647,7 @@ class LibrusApiClient:
 
             if failed_months and len(failed_months) == len(month_year_pairs):
                 raise RuntimeError("schedule: every month failed")
-            if failed_months:
+            if failed_months or "schedule" in self._fallback_used:
                 self._partial.add("schedule")
             # Nieudany miesiac: wpisy z poprzedniej listy z tego miesiaca.
             for month, year in failed_months:
@@ -1703,8 +1720,9 @@ class LibrusApiClient:
         generowac dodatkowego ruchu ani sladow otwierania szczegolow.
 
         Returns:
-            Lista dictow: subject, category, teacher, lesson, task_date,
-            due_date (ISO lub None), due_date_raw, days_until, href —
+            Lista dictow: subject (przedmiot), topic (temat zadania), category,
+            teacher, task_date, due_date (ISO lub None), due_date_raw,
+            days_until, href —
             posortowana po due_date (None na koncu).
         """
         today = _date.today()
@@ -1716,11 +1734,13 @@ class LibrusApiClient:
             for hw in get_homework(client, date_from, date_to):
                 due = _parse_librus_date(hw.completion_date)
                 task = _parse_librus_date(hw.task_date)
+                # librus-apix buduje Homework pozycyjnie z komorek wiersza:
+                # `lesson` = komorka 0 (Przedmiot), `subject` = komorka 2 (Temat).
                 result.append({
-                    "subject": hw.subject,
+                    "subject": hw.lesson,
+                    "topic": hw.subject,
                     "category": hw.category,
                     "teacher": hw.teacher,
-                    "lesson": hw.lesson,
                     "task_date": task.isoformat() if task else hw.task_date,
                     "due_date": due.isoformat() if due else None,
                     "due_date_raw": hw.completion_date,
@@ -1756,6 +1776,7 @@ class LibrusApiClient:
 
         def _work(client: Client) -> list[dict[str, Any]]:
             self._partial.discard("timetable")
+            self._fallback_used.discard("timetable")
             lessons: list[dict[str, Any]] = []
             failed_weeks: list[_date] = []
             for week_offset in range(weeks_ahead):
@@ -1765,7 +1786,7 @@ class LibrusApiClient:
                 target_monday = monday + timedelta(weeks=week_offset)
                 monday_dt = _dt.combine(target_monday, _dt.min.time())
                 try:
-                    week = get_timetable(client, monday_dt)
+                    week, used_fallback = _fetch_timetable_week(client, monday_dt)
                 except TokenError:
                     raise
                 except Exception as ex:
@@ -1774,6 +1795,8 @@ class LibrusApiClient:
                     )
                     failed_weeks.append(target_monday)
                     continue
+                if used_fallback:
+                    self._fallback_used.add("timetable")
                 # week to List[List[Period]] - lista dni, kazdy dzien lista lekcji
                 for day_periods in week:
                     for period in day_periods:
@@ -1789,13 +1812,14 @@ class LibrusApiClient:
                                 "weekday": period.weekday or "",
                                 "lesson_number": period.number,
                                 "info": dict(period.info) if period.info else {},
+                                "struck": bool(getattr(period, "struck", False)),
                             })
                         except AttributeError:
                             continue
 
             if failed_weeks and len(failed_weeks) == weeks_ahead:
                 raise RuntimeError("timetable: every week failed")
-            if failed_weeks:
+            if failed_weeks or "timetable" in self._fallback_used:
                 self._partial.add("timetable")
             # Nieudany tydzien: lekcje z poprzedniej listy z tego tygodnia.
             for week_monday in failed_weeks:

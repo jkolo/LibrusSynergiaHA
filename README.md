@@ -186,13 +186,18 @@ Legenda ikon:
 
 Karta dostarczana z integracją (rejestruje się sama). Pokazuje nadchodzące sprawdziany i kartkówki z liczbą dni do terminu (czerwone: dziś/jutro, pomarańczowe: do 3 dni) oraz lektury z terminarza. Lektury nie mają w Librusie własnej kategorii — integracja rozpoznaje je po słowie „lektur” w tytule lub opisie wpisu (`event_type: reading`).
 
+Sekcja **„Zmiany i wydarzenia”** (pojawia się tylko, gdy w terminarzu są takie wpisy; `show_notices: false` ją wyłącza) pokazuje nadchodzące odwołania, zastępstwa, przesunięcia, wycieczki i zebrania z ikonami jak w tagach kalendarza.
+
 ```yaml
 type: custom:librus-schedule-card
 entity: sensor.librus_<dziecko>_terminarz
 # title: Sprawdziany i lektury
 # show_exams: true
 # show_readings: true
+# show_notices: true
 ```
+
+**Typy wpisów terminarza** (`event_type` w sensorze terminarza i zdarzeniu `new_schedule_event`; w kalendarzu jako tag w summary): `exam`/`quiz`/`class_test`/`assessment`/`essay_test`/`test` (sprawdziany, `is_exam: true`), `day_off` `[WOLNE]`, `teacher_absence`, `cancelled` `[ODWOLANE]` (np. „Kartkówka odwołana” — to już nie sprawdzian), `substitution` `[ZASTEPSTWO]`, `lesson_shift` `[PRZESUNIECIE]`, `trip` `[WYCIECZKA]`, `parent_meeting` `[ZEBRANIE]`, `reading` `[LEKTURA]`, `other`. Wpis terminarza ma też `hour`/`hour_to` (godziny od–do) i `link` (np. spotkanie online); pole `subject` zadań domowych to przedmiot, a temat zadania jest w `topic`.
 
 ### Karta terminarza (wszystkie wpisy)
 
@@ -237,7 +242,7 @@ content: |
   {% if hw %}
   | Termin | Przedmiot | Kategoria | Temat |
   |--------|-----------|-----------|-------|
-  {% for h in hw %}| **{{ h.due_date or '?' }}** | {{ h.subject }} | {{ h.category }} | {{ h.lesson }} |
+  {% for h in hw %}| **{{ h.due_date or '?' }}** | {{ h.subject }} | {{ h.category }} | {{ h.topic }} |
   {% endfor %}
   {% else %}Brak zadań domowych.{% endif %}
 ```

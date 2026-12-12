@@ -399,7 +399,7 @@ def _attrs_behavior_points(data: dict[str, Any]) -> dict[str, Any]:
 
 # Pola zadania domowego wystawiane w atrybutach (bez href/due_date_raw).
 _HOMEWORK_ATTR_FIELDS = (
-    "subject", "category", "teacher", "lesson", "task_date", "due_date",
+    "subject", "topic", "category", "teacher", "task_date", "due_date",
     "days_until",
 )
 

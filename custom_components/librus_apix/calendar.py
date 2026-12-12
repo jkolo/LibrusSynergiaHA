@@ -42,6 +42,11 @@ EVENT_TYPE_TAGS = {
     "test": ("TEST", "🧪"),
     "day_off": ("WOLNE", "🏖️"),
     "teacher_absence": ("NIEOBECNOSC-NAUCZYCIELA", "👤"),
+    "cancelled": ("ODWOLANE", "❌"),
+    "substitution": ("ZASTEPSTWO", "🔄"),
+    "lesson_shift": ("PRZESUNIECIE", "↔️"),
+    "trip": ("WYCIECZKA", "🚌"),
+    "parent_meeting": ("ZEBRANIE", "👪"),
     "reading": ("LEKTURA", "📖"),
     "other": ("INFO", "📌"),
 }
@@ -131,14 +136,20 @@ def _schedule_event_to_calendar_event(event_dict: dict) -> CalendarEvent | None:
         desc_parts.append(f"Kategoria: {category}")
     # librus-apix wstawia literal "unknown"; dzien widac w dacie, a typ w tagu.
     hour = event_dict.get("hour")
+    hour_to = event_dict.get("hour_to") or ""
     if hour and hour != "unknown":
-        desc_parts.append(f"Godzina: {hour}")
+        desc_parts.append(f"Godzina: {hour} - {hour_to}" if hour_to else f"Godzina: {hour}")
     lesson_no = event_dict.get("lesson_number")
     if lesson_no not in (None, "", "unknown"):
         desc_parts.append(f"Lekcja nr: {lesson_no}")
+    if link := event_dict.get("link"):
+        desc_parts.append(f"Link: {link}")
     description = "\n".join(desc_parts)
 
     start_time, end_time = _parse_hour_range(event_dict.get("hour", ""))
+    # Prawdziwy koniec wpisu ("Czas: 08:55 - 10:35") z `hour_to`.
+    if hour_to:
+        end_time = _parse_hour_range(hour_to)[0] or end_time
     tz = dt_util.DEFAULT_TIME_ZONE
 
     if start_time:
@@ -148,6 +159,8 @@ def _schedule_event_to_calendar_event(event_dict: dict) -> CalendarEvent | None:
             if end_time
             else start_dt + timedelta(minutes=45)
         )
+        if end_dt <= start_dt:
+            end_dt = start_dt + timedelta(minutes=45)
         return CalendarEvent(
             start=start_dt,
             end=end_dt,
@@ -163,12 +176,15 @@ def _schedule_event_to_calendar_event(event_dict: dict) -> CalendarEvent | None:
 
 
 # Klucze `info` z planu lekcji Librusa (tekst dymka) -> tag w summary.
-# Kolejnosc = priorytet: dzien wolny > odwolane > zastepstwo.
+# Kolejnosc = priorytet: dzien wolny > odwolane > przesuniecie > zastepstwo.
 _LESSON_INFO_TAGS = (
     ("dzien wolny", ("WOLNE", "🏖️")),
     ("odwolan", ("ODWOLANE", "❌")),
+    ("przesuni", ("PRZESUNIETA", "↔️")),
     ("zastep", ("ZASTEPSTWO", "🔄")),
 )
+_TAG_DAY_OFF = ("WOLNE", "🏖️")
+_TAG_CANCELLED = ("ODWOLANE", "❌")
 _SWAP_LABELS = (
     ("teacher_swap", "Nauczyciel"),
     ("subject_swap", "Przedmiot"),
@@ -183,8 +199,22 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
 
 
-def _lesson_tag(info: dict) -> tuple[str, str] | None:
+def _lesson_tag(
+    info: dict, *, struck: bool = False, day_off: bool = False
+) -> tuple[str, str] | None:
+    """Tag lekcji: dzien wolny > przekreslona/odwolana > przesunieta > zastepstwo.
+
+    `day_off` (dzien wolny z terminarza) i `struck` (lekcja przeniesiona stad,
+    nic w zamian — komorka tylko z przekreslonym wpisem) wygrywaja z tekstem
+    dymka: przekreslona komorka ma tez klucz "przesuniecie", a to odwolanie.
+    """
+    if day_off:
+        return _TAG_DAY_OFF
     keys = [_fold(str(k)) for k in info]
+    if any("dzien wolny" in k for k in keys):
+        return _TAG_DAY_OFF
+    if struck:
+        return _TAG_CANCELLED
     for fragment, tag in _LESSON_INFO_TAGS:
         if any(fragment in k for k in keys):
             return tag
@@ -225,7 +255,7 @@ def _lesson_to_calendar_event(period: dict) -> CalendarEvent | None:
     subject = period.get("subject") or "(lekcja)"
     teacher_classroom = period.get("teacher_and_classroom") or ""
     lesson_no = period.get("lesson_number")
-    summary = f"{lesson_no}. {subject}" if lesson_no else subject
+    summary = f"{lesson_no}. {subject}" if lesson_no is not None else subject
 
     desc_parts = []
     if teacher_classroom:
@@ -236,8 +266,12 @@ def _lesson_to_calendar_event(period: dict) -> CalendarEvent | None:
     # Temat dolacza koordynator ze "Zrealizowanych lekcji" (tylko minione).
     if topic := period.get("topic"):
         desc_parts.append(f"Temat: {topic}")
+    if period.get("struck"):
+        desc_parts.append("Lekcja przekreślona w planie (odwołana lub przeniesiona)")
     description = "\n".join(desc_parts)
-    tag = _lesson_tag(info)
+    tag = _lesson_tag(
+        info, struck=bool(period.get("struck")), day_off=bool(period.get("day_off"))
+    )
     if tag:
         summary = f"{tag[1]} [{tag[0]}] {summary}"
 
@@ -364,8 +398,8 @@ def _homework_to_calendar_event(raw: dict) -> CalendarEvent | None:
     summary = f"📚 [ZADANIE] {' — '.join(parts)}"
 
     desc_parts: list[str] = []
-    if raw.get("lesson"):
-        desc_parts.append(f"Temat: {raw['lesson']}")
+    if raw.get("topic"):
+        desc_parts.append(f"Temat: {raw['topic']}")
     if raw.get("teacher"):
         desc_parts.append(f"Nauczyciel: {raw['teacher']}")
     if raw.get("task_date"):

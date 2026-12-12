@@ -13,6 +13,23 @@ export function examLabel(eventType: string): string {
   return EXAM_LABELS[eventType] ?? "Sprawdzian";
 }
 
+/** Typy wpisów terminarza poza sprawdzianami i lekturami: ikona i etykieta (jak tagi w kalendarzu). */
+const NOTICE_TYPES: Record<string, { icon: string; label: string }> = {
+  cancelled: { icon: "❌", label: "Odwołane" },
+  substitution: { icon: "🔄", label: "Zastępstwo" },
+  lesson_shift: { icon: "↔️", label: "Przesunięcie" },
+  trip: { icon: "🚌", label: "Wycieczka" },
+  parent_meeting: { icon: "👪", label: "Zebranie" },
+};
+
+export function noticeIcon(eventType: string): string {
+  return NOTICE_TYPES[eventType]?.icon ?? "📌";
+}
+
+export function noticeLabel(eventType: string): string {
+  return NOTICE_TYPES[eventType]?.label ?? "Wydarzenie";
+}
+
 /** "dziś", "jutro", "za N dni" — Polish uses "dni" for every N ≥ 2. */
 export function daysUntilLabel(days: number): string {
   if (days <= 0) return "dziś";
@@ -40,6 +57,11 @@ export function pickExams(events: HassScheduleEvent[]): HassScheduleEvent[] {
 
 export function pickReadings(events: HassScheduleEvent[]): HassScheduleEvent[] {
   return upcomingByDate(events.filter(e => e.event_type === "reading"));
+}
+
+/** Odwołania, zastępstwa, przesunięcia, wycieczki i zebrania — najbliższe najpierw. */
+export function pickNotices(events: HassScheduleEvent[]): HassScheduleEvent[] {
+  return upcomingByDate(events.filter(e => e.event_type in NOTICE_TYPES));
 }
 
 const WEEKDAY_SHORT: Record<string, string> = {

@@ -352,7 +352,7 @@ class TestScheduleSensor:
 def _hw(subject="Matematyka", days_until=2, due="2026-10-02"):
     return {
         "subject": subject, "category": "Zadanie domowe", "teacher": "Anna",
-        "lesson": "Funkcje", "task_date": "2026-09-25", "due_date": due,
+        "topic": "Funkcje", "task_date": "2026-09-25", "due_date": due,
         "due_date_raw": f"{due} piątek", "days_until": days_until, "href": "9",
     }
 

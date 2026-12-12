@@ -17,7 +17,7 @@ from .test_coordinator import fake_client  # noqa: F401  (fixture)
 
 SECTIONS = {
     "async_get_schedule_events": ("schedule", [{"date": "2099-01-01", "title": "S", "subject": "m", "is_exam": True}]),
-    "async_get_timetable_events": ("timetable", [{"date": "2099-01-01", "subject": "m", "lesson_number": 1}]),
+    "async_get_timetable_events": ("timetable", [{"date": "2099-01-01", "subject": "m", "lesson_number": 1, "day_off": False}]),
     "async_get_attendance": ("attendance", [{"date": "2099-01-01", "symbol": "ob"}]),
     "async_get_announcements": ("announcements", [{"date": "2099-01-01", "title": "A"}]),
 }
@@ -65,7 +65,8 @@ async def test_empty_list_is_a_valid_result(hass, fake_client):
 
 async def test_coordinator_passes_previous_lists_to_fetchers(hass, fake_client):
     prev_schedule = [{"date": "2099-01-01", "title": "S", "subject": "m", "is_exam": True}]
-    prev_timetable = [{"date": "2099-01-01", "subject": "m"}]
+    # `day_off` to pole pochodne (koordynator ustawia je w kazdym cyklu).
+    prev_timetable = [{"date": "2099-01-01", "subject": "m", "day_off": False}]
     fake_client.async_get_schedule_events = AsyncMock(return_value=prev_schedule)
     fake_client.async_get_timetable_events = AsyncMock(return_value=prev_timetable)
     coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
@@ -112,12 +113,12 @@ async def test_schedule_failed_month_filled_from_previous(hass, client):
     schedule = defaultdict(list)
     schedule[today.day].append(event)
 
-    def _get_schedule(_client, month, year, _detail):
+    def _get_schedule(_client, month, year):
         if int(month) == nxt.month:
             raise RuntimeError("503")
-        return schedule
+        return schedule, False
 
-    with patch("custom_components.librus_apix.get_schedule", side_effect=_get_schedule):
+    with patch("custom_components.librus_apix._fetch_schedule_month", side_effect=_get_schedule):
         result = await client.async_get_schedule_events(
             months_ahead=2, only_exams=False, previous=[cached_next, cached_this_month_old]
         )
@@ -131,7 +132,7 @@ async def test_schedule_failed_month_filled_from_previous(hass, client):
 
 
 async def test_schedule_all_months_failed_returns_none(hass, client):
-    with patch("custom_components.librus_apix.get_schedule", side_effect=RuntimeError("503")):
+    with patch("custom_components.librus_apix._fetch_schedule_month", side_effect=RuntimeError("503")):
         assert await client.async_get_schedule_events(
             months_ahead=2, only_exams=False, previous=[{"date": "2099-01-01"}]
         ) is None
@@ -144,12 +145,12 @@ async def test_schedule_previous_respects_only_exams(hass, client):
         {"title": "O", "date": nxt.isoformat(), "is_exam": False, "days_until": 1},
     ]
 
-    def _get_schedule(_client, month, year, _detail):
+    def _get_schedule(_client, month, year):
         if int(month) == nxt.month:
             raise RuntimeError("503")
-        return defaultdict(list)
+        return defaultdict(list), False
 
-    with patch("custom_components.librus_apix.get_schedule", side_effect=_get_schedule):
+    with patch("custom_components.librus_apix._fetch_schedule_month", side_effect=_get_schedule):
         result = await client.async_get_schedule_events(
             months_ahead=2, only_exams=True, previous=prev
         )
@@ -177,16 +178,16 @@ async def test_timetable_failed_week_filled_from_previous(hass, client):
     def _get_timetable(_client, monday_dt):
         if monday_dt.date() == next_monday:
             raise RuntimeError("503")
-        return [[_period(monday, "Swiezy")]]
+        return [[_period(monday, "Swiezy")]], False
 
-    with patch("custom_components.librus_apix.get_timetable", side_effect=_get_timetable):
+    with patch("custom_components.librus_apix._fetch_timetable_week", side_effect=_get_timetable):
         result = await client.async_get_timetable_events(weeks_ahead=2, previous=prev)
 
     assert [l["subject"] for l in result] == ["Swiezy", "Z cache"]
 
 
 async def test_timetable_all_weeks_failed_returns_none(hass, client):
-    with patch("custom_components.librus_apix.get_timetable", side_effect=RuntimeError("503")):
+    with patch("custom_components.librus_apix._fetch_timetable_week", side_effect=RuntimeError("503")):
         assert await client.async_get_timetable_events(
             weeks_ahead=2, previous=[{"date": "2099-01-01"}]
         ) is None

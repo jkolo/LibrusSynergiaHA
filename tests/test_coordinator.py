@@ -518,7 +518,7 @@ async def test_repair_issue_auth_failed_on_libraryauth_error(
 def _homework(subject: str = "Matematyka", due: str = "2026-10-02") -> dict:
     return {
         "subject": subject, "category": "Zadanie domowe", "teacher": "Anna",
-        "lesson": "Funkcje", "task_date": "2026-09-25", "due_date": due,
+        "topic": "Funkcje", "task_date": "2026-09-25", "due_date": due,
         "due_date_raw": f"{due} piątek", "days_until": 7, "href": "1",
     }
 
@@ -565,7 +565,7 @@ async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client):
         "subject": "Polski",
         "category": "Zadanie domowe",
         "teacher": "Anna",
-        "lesson": "Funkcje",
+        "topic": "Funkcje",
         "task_date": "2026-09-25",
         "due_date": "2026-10-03",
         "days_until": 7,
@@ -693,3 +693,71 @@ async def test_upgrade_cache_without_notes_does_not_fire(hass: HomeAssistant, fa
     await hass.async_block_till_done()
 
     assert coordinator.consume_pending_event("new_note") is None
+
+
+async def test_coordinator_marks_timetable_in_both_result_branches(hass, fake_client):
+    schedule = [{
+        "date": "2099-01-05", "title": "Ferie", "subject": "", "is_day_off": True,
+        "is_exam": False, "event_type": "day_off",
+    }]
+    timetable = [{"date": "2099-01-05", "lesson_number": 1}, {"date": "2099-01-06", "lesson_number": 1}]
+    fake_client.async_get_schedule_events = AsyncMock(return_value=schedule)
+    fake_client.async_get_timetable_events = AsyncMock(return_value=timetable)
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+
+    await coordinator.async_refresh()
+    assert [l["day_off"] for l in coordinator.data["timetable"]] == [True, False]
+
+    # Oceny sie nie pobraly: galaz z cache, plan nadal oznaczony.
+    fake_client.async_get_grades = AsyncMock(return_value=None)
+    await coordinator.async_refresh()
+    assert [l["day_off"] for l in coordinator.data["timetable"]] == [True, False]
+
+
+async def test_repair_issue_after_three_parser_fallback_cycles(
+    hass: HomeAssistant, fake_client, mock_config_entry
+):
+    """3 cykle z rzedu z parserem z biblioteki (plan/terminarz) = repair issue; czysty cykl go usuwa."""
+    from custom_components.librus_apix.coordinator import ISSUE_PARSER_FALLBACK
+
+    mock_config_entry.add_to_hass(hass)
+    coordinator = LibrusDataUpdateCoordinator(
+        hass, fake_client, config_entry=mock_config_entry
+    )
+    issue_id = coordinator._issue_id(ISSUE_PARSER_FALLBACK)
+    registry = ir.async_get(hass)
+
+    fake_client.take_fallback = MagicMock(return_value={"timetable"})
+    for _ in range(2):
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+    assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_key == ISSUE_PARSER_FALLBACK
+
+    fake_client.take_fallback = MagicMock(return_value=set())
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_fallback_streak_is_broken_by_a_clean_cycle(
+    hass: HomeAssistant, fake_client, mock_config_entry
+):
+    from custom_components.librus_apix.coordinator import ISSUE_PARSER_FALLBACK
+
+    mock_config_entry.add_to_hass(hass)
+    coordinator = LibrusDataUpdateCoordinator(
+        hass, fake_client, config_entry=mock_config_entry
+    )
+    for returned in ({"schedule"}, {"schedule"}, set(), {"schedule"}, {"schedule"}):
+        fake_client.take_fallback = MagicMock(return_value=returned)
+        await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert ir.async_get(hass).async_get_issue(
+        DOMAIN, coordinator._issue_id(ISSUE_PARSER_FALLBACK)
+    ) is None

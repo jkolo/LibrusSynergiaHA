@@ -2,7 +2,10 @@ import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import type { HassScheduleEvent, HomeAssistant } from "./types.js";
 import { formatShortDate } from "./grade-format.js";
-import { daysUntilLabel, examLabel, pickExams, pickReadings, shortWeekday, urgency } from "./schedule-view.js";
+import {
+  daysUntilLabel, examLabel, noticeIcon, noticeLabel, pickExams, pickNotices, pickReadings,
+  shortWeekday, urgency,
+} from "./schedule-view.js";
 
 interface LibrusScheduleCardConfig {
   type: string;
@@ -11,6 +14,8 @@ interface LibrusScheduleCardConfig {
   title?: string;
   show_exams?: boolean;
   show_readings?: boolean;
+  /** Odwołania, zastępstwa, przesunięcia, wycieczki, zebrania (domyślnie włączone; sekcja znika, gdy pusta). */
+  show_notices?: boolean;
 }
 
 @customElement("librus-schedule-card")
@@ -65,6 +70,22 @@ export class LibrusScheduleCard extends LitElement {
     </li>`;
   }
 
+  private _renderNotice(e: HassScheduleEvent) {
+    const text = [e.subject, e.title].filter((t, i, all) => t && all.indexOf(t) === i).join(" — ");
+    return html`<li class="row">
+      ${this._renderWhen(e)}
+      <div class="what">
+        <div class="headline">
+          <span class="kind kind-${e.event_type}">${noticeIcon(e.event_type)} ${noticeLabel(e.event_type)}</span>
+          <span class="subject">${text}</span>
+        </div>
+        ${e.description
+          ? html`<div class="desc" title="${e.description}">${e.description}</div>`
+          : nothing}
+      </div>
+    </li>`;
+  }
+
   private _renderSection(
     heading: string,
     events: HassScheduleEvent[],
@@ -89,6 +110,7 @@ export class LibrusScheduleCard extends LitElement {
     const truncated = Boolean(st.attributes?.events_truncated);
     const showExams = this._config.show_exams !== false;
     const showReadings = this._config.show_readings !== false;
+    const notices = this._config.show_notices !== false ? pickNotices(events) : [];
 
     return html`
       <ha-card>
@@ -104,6 +126,9 @@ export class LibrusScheduleCard extends LitElement {
               "Lektury", pickReadings(events), "Brak lektur w terminarzu",
               e => this._renderReading(e),
             )
+          : nothing}
+        ${notices.length
+          ? this._renderSection("Zmiany i wydarzenia", notices, "", e => this._renderNotice(e))
           : nothing}
         ${truncated
           ? html`<div class="note">Terminarz przycięty — dalsze wpisy są w kalendarzu „Terminarz”.</div>`
@@ -175,6 +200,7 @@ export class LibrusScheduleCard extends LitElement {
     .headline { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
     .kind { font-weight: 600; color: var(--primary-text-color); }
     .kind-quiz { color: var(--warning-color, #ffa600); }
+    .kind-cancelled { color: var(--error-color, #db4437); }
     .subject { color: var(--primary-text-color); }
     .kind + .subject { color: var(--secondary-text-color); }
     .desc {
@@ -202,7 +228,7 @@ export class LibrusScheduleCard extends LitElement {
 (window as Window & { customCards?: unknown[] }).customCards!.push({
   type: "librus-schedule-card",
   name: "Librus — Sprawdziany i lektury",
-  description: "Nadchodzące sprawdziany i kartkówki z liczbą dni do terminu oraz lektury z terminarza.",
+  description: "Nadchodzące sprawdziany i kartkówki z liczbą dni do terminu, lektury oraz odwołania, zastępstwa, wycieczki i zebrania z terminarza.",
 });
 
 declare global {
