@@ -1280,7 +1280,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "title": ann.get("title", ""),
                     "author": ann.get("author", ""),
                     "date": ann.get("date", ""),
-                    "description": ann.get("description", ""),
+                    "description": _short_description(ann.get("description", "")),
                 })
 
     def _set_absence_symbol(self, key: str, symbol: str) -> None:

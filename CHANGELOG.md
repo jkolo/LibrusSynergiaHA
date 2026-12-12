@@ -1,5 +1,41 @@
 # Changelog
 
+## [4.1.0] – 2026-12-12
+
+### Zmienione zachowanie
+
+- **Zadania domowe: `subject` to teraz przedmiot szkolny, a tytuł zadania jest w nowym polu `topic`.** Dotąd `subject` zawierał temat, a przedmiot był w `lesson`. Pole `lesson` zostało usunięte. Dotyczy sensora zadań (`homework`, `by_subject`), kalendarza zadań i zdarzenia `new_homework`. Szablony i karty czytające `lesson` trzeba przepisać na `subject`, a dawne `subject` na `topic`. „Nowe zadanie” jest rozpoznawane po identyfikatorze zadania w Librusie (gdy Librus go podaje), więc zmiana tematu nie daje ponownego zdarzenia.
+- **Nowe wartości `event_type` w terminarzu:** `cancelled`, `substitution`, `lesson_shift`, `trip`, `parent_meeting` (oraz `day_off` rozpoznawany po frazach, nie po rdzeniach słów). Automatyzacje filtrujące po `event_type` lub tagu w summary kalendarza (`[ODWOLANE]`, `[ZASTEPSTWO]`, `[PRZESUNIECIE]`, `[WYCIECZKA]`, `[ZEBRANIE]`) zobaczą wpisy, które dotąd były `other`. „Kartkówka odwołana” nie jest już sprawdzianem.
+- **`new_absence` ma pole `change`** (`new` / `justified` / `changed`) i `previous` (poprzedni symbol). Usprawiedliwienie nieobecności (`nb` → `u`) i zwolnienie (`zw`) wywołują to samo zdarzenie, więc automatyzacja „nowa nieobecność” powinna sprawdzać `change == 'new'`.
+- **Zdarzenia mogą odpalić kilka razy w jednym cyklu.** Gdy pojawi się kilka nowych ocen, nieobecności, wiadomości itd., encja `event.*` zmienia stan raz na każdy element (do 10 na klucz). Automatyzacje reagujące na zdarzenia ustaw na `mode: queued`.
+- **`value` ocen punktowych i procentowych z policzonym `percent` to `null`** (wcześniej surowa liczba punktów mogła wyglądać jak ocena). Procent jest w `percent`, a średnia z takich ocen w `average_percent`; stan sensora średniej liczy tylko skalę 1–6.
+- **`days_until` liczone przy odczycie**, nie przy pobraniu, w strefie czasowej HA: o północy wartości w sensorach terminarza i zadań przeskakują bez nowego pobrania, a minione wpisy znikają z list.
+- **Pierwszy cykl po aktualizacji tylko zapamiętuje stan** (nowy format kluczy `SEEN_SCHEMA`): nie wyśle zdarzeń o istniejących ocenach, nieobecnościach, terminarzu itd. Dane z cache zostają, więc encje nie znikają.
+- **Duże listy w atrybutach są pełne w stanie na żywo, ale nie trafiają do historii (recordera).** Dotyczy `grade_details`, `grade_list`, `absences`, `lates`, `absence_dates`, `late_dates`, `announcements`, `homework`, `by_subject`, `lessons`, `events`, `messages`, `entries`, `notes`, `averages_by_subject`: karty i szablony widzą wszystkie pozycje (nic nie jest przycinane do kilkunastu), ale wykresy historii i logbook ich nie zapisują. Małe atrybuty (liczniki, `latest_*`, flagi) są zapisywane, a ich rozmiar pilnuje test (poniżej 16 KB limitu recordera). Wyjątki: opisy ogłoszeń na liście do 500 znaków, treść zadania do 300, opis wpisu terminarza do 150, a teksty w `latest_*` są skracane. Flagi `*_truncated` zostały (m.in. `announcements_truncated`, `messages_truncated`, `homework_truncated`), ale normalnie są `false` — to tylko siatka bezpieczeństwa (256 KB na listę).
+
+### Dodano
+
+- **Sensory planu lekcji:** `sensor.librus_<dziecko>_plan_dzis`, `plan_jutro` (stan: liczba lekcji, które się odbywają; atrybuty `date`, `days_ahead`, `lessons` z tagiem i tematem) i `nastepna_lekcja` (trwająca albo najbliższa lekcja: `starts_at`, `ends_at`, `in_progress`, `room`, `tag`). Przeliczają się na granicach lekcji, bez zapytań do Librusa.
+- **Zadania domowe z treścią.** Lista zadań zadanych przez nauczycieli z gateway API (`HomeWorkAssignments`, tylko lista) dokłada pole `content` i `source` (`gateway` / `html`): w atrybutach sensora do 300 znaków (`content_truncated`), pełna w kalendarzu, do 500 znaków w `new_homework`. Konto bez tego modułu działa na samej liście HTML.
+- **Zdarzenie `new_timetable_change`:** zastępstwo, odwołanie lub przesunięcie lekcji (jedno na lekcję) albo dzień wolny (jedno na dzień).
+- **Średnie z Librusa i procenty.** Atrybuty `librus_average` (średnia policzona przez Librus dla bieżącego semestru) i `average_percent` na sensorach przedmiotów, `average_percent` na średniej ogólnej. Oceny punktowe („Oceny punktowe”) są czytane ze strony ocen razem z `max_points` i `percent`.
+- **Własne parsery planu lekcji i terminarza** (przesunięte lekcje, godziny, numer lekcji, wieloliniowy opis, link do spotkania) z automatycznym fallbackiem do biblioteki i repair issue `librus_parser_fallback` po trzech cyklach z rzędu. Karta `librus-schedule-card` pokazuje w sekcji „Zmiany i wydarzenia” odwołania, zastępstwa, wycieczki i zebrania.
+- **Przerwy Librusa nie kasują encji.** Sekcja, której pobranie się nie udało, zostaje przy poprzednich danych; częściowe pobranie nie tworzy fałszywych zdarzeń.
+- **Zachowanie, punkty zachowania i tematy lekcji.** `sensor.librus_<dziecko>_zachowanie` (ocena z zachowania: wystawiona przed przewidywaną), `punkty_zachowania` (tylko w szkołach z systemem punktowym; atrybuty `entries`, sumy) i zdarzenie `new_behavior_entry` (nowy wpis punktowy lub nowa ocena z zachowania). `sensor.librus_<dziecko>_tematy` (zrealizowane lekcje z ostatnich 7 dni z tematami, stan: liczba dzisiejszych) oraz „Temat:” w opisie lekcji w kalendarzu planu. Tematy wymagają modułu „Zrealizowane lekcje”: przy „Brak dostępu” integracja loguje się ponownie, zamiast pokazywać pustą listę.
+- **Limit 16 KB recordera bez obcinania list.** Duże atrybuty-listy są wyłączone z recordera (`_unrecorded_attributes`), a resztę atrybutów pilnuje test na skrajnych danych (każdy sensor, także per przedmiot i plan).
+
+### Naprawiono
+
+- **Atrybuty przekraczały 16 KB i nie trafiały do historii** (nieobecności, ogłoszenia, oceny przedmiotu, zadania, tematy, wiadomości, uwagi, plan dnia). Duże listy są teraz poza recorderem, a to, co się zapisuje, mieści się w limicie (patrz „Zmienione zachowanie”).
+- **Konta nie dzielą już ciasteczek ani tokenu.** Każde konto (dziecko) ma własny słoik ciasteczek i token w kliencie, więc przy kilku kontach sesje nie nadpisują się nawzajem.
+- **Ponowne logowanie i reauth bez powodu.** Sesja jest sprawdzana trójstanowo (działa / martwa / niejednoznaczna); „Brak dostępu” do modułu przy działającej sesji blokuje tylko ten moduł (1 h, potem 24 h), a nie całą integrację. Pierwsze odrzucenie hasła to ponowienie z backoffem 5 min (×2 do 2 h), dopiero drugie z rzędu uruchamia reauth. Przerwa serwisowa i błędy sieci nie są liczone jako złe hasło.
+- **Zawieszone zapytania.** Zapytania do Librusa mają timeout (10 s połączenie, 30 s odpowiedź), a połączenie jest utrzymywane w obrębie cyklu i zamykane na jego końcu. Błąd parsowania jednej sekcji nie wymusza ponownego logowania.
+- **Po aktualizacji integracji odświeżenie za 60 s** (zamiast czekać pełny interwał), przy zmianie wersji w cache.
+- **Parsowanie ocen.** `+5`, `5+`, `4,5`, `4/5`, `95%`, `14/20`; poprawna `value` dla ocen opisowych; linie dymka sklejone przez bibliotekę (`Licz do średniej: takWaga: 2`); nowy schemat ocen opisowych; oceny T/np; powiązanie poprawy z oryginałem według sąsiedztwa; styczeń to semestr 1, chyba że Librus ma już oceny semestru 2.
+- **Terminarz i plan.** Godziny, numer lekcji (nie „Czas: 08:55” jako lekcja 8), zastępstwa, tożsamość wpisów po linku (zmiana tytułu nie tworzy „nowego wpisu”, przeniesiony sprawdzian alarmuje ponownie), dni wolne po frazach (nie „Sprawdzian dyrektorski”), dni wolne w planie także z cache.
+- **Zdarzenia.** Jedna lista widzianych wpisów na dziedzinę, zapisywana w cache (przeżywa restart); północ przelicza „dziś” bez nowego pobrania; nowe oceny z kategorią i komentarzem w `new_grade`.
+- **Załączniki i wiadomości.** Adres załącznika jest walidowany (host Librusa), przekierowania są obsługiwane ręcznie, odpowiedź HTML jest odrzucana, rozmiar pliku ograniczony. Stan „nieprzeczytana” bierze się ze świeżo pobranych stron, usunięte wiadomości znikają z listy, a nowość wiadomości liczona jest po pełnej historii.
+
 ## [4.0.0] – 2026-09-25
 
 ### ⚠️ Zmiana łamiąca

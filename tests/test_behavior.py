@@ -262,8 +262,8 @@ def test_behavior_attrs_without_entries_and_points_attrs_trimmed() -> None:
     assert attrs["system"] == "points"
 
     pattrs = _attrs_behavior_points(_data(b))
-    assert len(pattrs["entries"]) == 20
-    assert pattrs["entries_truncated"] is True
+    assert len(pattrs["entries"]) == 30  # pelna lista (poza recorderem)
+    assert pattrs["entries_truncated"] is False
     assert pattrs["points_start"] == 240
     assert pattrs["positive_sum"] == 150
     assert pattrs["negative_sum"] == 0
