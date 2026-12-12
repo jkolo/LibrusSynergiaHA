@@ -122,6 +122,7 @@ def coord_client(mock_student_info):
         setattr(c, f"async_get_{name}", AsyncMock(return_value=[]))
     c.async_get_behavior = AsyncMock(return_value={})
     c.async_get_attendance_stats = AsyncMock(return_value=None)
+    c.async_get_homework_assignments = AsyncMock(return_value=None)
     c.async_get_librus_averages = AsyncMock(return_value={"matematyka": {"1": 4.5, "2": None, "0": 4.5}})
     return c
 

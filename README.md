@@ -263,6 +263,8 @@ content: |
 Te same dane są w kalendarzach `calendar.librus_imie_nazwisko_terminarz` i
 `calendar.librus_imie_nazwisko_zadania_domowe`: w pełnej wersji, bez przycinania listy do limitu atrybutów.
 
+**Treść zadań.** Integracja czyta listę zadań od nauczycieli z gateway API Librusa (`HomeWorkAssignments`, tylko lista — bez otwierania szczegółów zadania) i dokłada pole `content` (w atrybutach sensora do 300 znaków, `content_truncated: true` gdy przycięte; pełna treść w opisie wydarzenia kalendarza i do 500 znaków w zdarzeniu `new_homework`). Pole `source` mówi, skąd jest pozycja (`gateway` albo `html`). Konto bez tego modułu (np. konto rodzica) działa jak dotąd na samej liście HTML. W logu debug (`custom_components.librus_apix: debug`) jest linia „Homework gateway: matched=… unread=…” — same liczniki, bez treści.
+
 ### Wykres średniej z przedmiotu (Gauge)
 ```yaml
 type: gauge

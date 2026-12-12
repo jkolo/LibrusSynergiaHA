@@ -33,6 +33,7 @@ async def test_coordinator_uses_the_same_rule(hass, freezer, month, semester):
     client.async_get_behavior = AsyncMock(return_value={})
     client.async_get_librus_averages = AsyncMock(return_value={})
     client.async_get_attendance_stats = AsyncMock(return_value=None)
+    client.async_get_homework_assignments = AsyncMock(return_value=None)
     coordinator = LibrusDataUpdateCoordinator(hass, client)
     await coordinator.async_refresh()
     assert coordinator.data["current_semester"] == semester
@@ -57,6 +58,7 @@ async def test_january_keeps_semester_one_grades_and_librus_average(hass, freeze
         return_value={"matematyka": {"1": 4.6, "2": None, "0": 4.6}}
     )
     client.async_get_attendance_stats = AsyncMock(return_value=None)
+    client.async_get_homework_assignments = AsyncMock(return_value=None)
     coordinator = LibrusDataUpdateCoordinator(hass, client)
     await coordinator.async_refresh()
 
@@ -155,6 +157,7 @@ async def test_coordinator_uses_the_semester_decided_by_the_grades_fetch(hass, f
         client.async_get_behavior = AsyncMock(return_value={})
         client.async_get_librus_averages = AsyncMock(return_value={})
         client.async_get_attendance_stats = AsyncMock(return_value=None)
+        client.async_get_homework_assignments = AsyncMock(return_value=None)
         client.grades_semester = decided
         coordinator = LibrusDataUpdateCoordinator(hass, client)
         await coordinator.async_refresh()

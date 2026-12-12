@@ -43,6 +43,7 @@ from .const import (
     SCAN_INTERVAL,
 )
 from .grade_corrections import link_grade_corrections
+from .homework_merge import GATEWAY_BLOCKED, merge_homework
 from .lesson_tags import TAG_KINDS, lesson_tag
 from .time_utils import days_until, is_recent, schedule_months_ahead, today as _today
 from .humanize import (
@@ -125,8 +126,24 @@ SEED_DOMAINS = (
 )
 
 
+# Wylacznik kanalu gateway (`HomeWorkAssignments`): False = tylko lista HTML,
+# bez zapytan o tresc zadan.
+_HOMEWORK_GATEWAY_ENABLED = True
+_HOMEWORK_DAYS_AHEAD = 30
+# Pseudo-dziedzina w `_seeded` (trwale w cache): gateway odpowiedzial juz raz i
+# jego pozycje tylko-z-gateway zostaly zapamietane (pierwsza taka odpowiedz tylko
+# seeduje te pozycje, bez zdarzen).
+_HOMEWORK_GATEWAY_SEEDED = "homework_gateway"
+
+
 def _homework_key(hw: dict) -> tuple:
-    """Identity of a homework item for new-item detection."""
+    """Identity of a homework item for new-item detection.
+
+    Znormalizowane id zadania (z HTML `href` albo gateway `Id`), bo zmiana
+    tematu nie moze dawac "nowego" zadania; bez id — krotka pol (stary ksztalt).
+    """
+    if hw.get("id"):
+        return ("id", hw["id"])
     return (
         hw.get("subject", ""), hw.get("due_date_raw", ""),
         hw.get("category", ""), hw.get("topic", ""),
@@ -400,6 +417,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # trwale w cache, zeby usprawiedliwienie po restarcie nie zginelo.
         self._absence_symbols: dict[str, str] = {}
         self._seen_homework_keys: dict[tuple, None] = {}
+        # Klucze pozycji tylko-z-gateway: zostaja w zbiorze widzianych, gdy gateway
+        # w danym cyklu nie odpowiedzial (blad, blokada, wylacznik).
+        self._seen_homework_gateway_keys: set[tuple] = set()
+        # Czy gateway odpowiedzial w biezacym cyklu (ustawia `_fetch_homework`).
+        self._homework_gateway_answered = False
         self._seen_schedule_keys: dict[tuple, None] = {}
         self._seen_note_ids: dict[Any, None] = {}
         self._seen_behavior_keys: dict[tuple, None] = {}
@@ -528,8 +550,14 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for att in tracked:
                 self._set_absence_symbol(_absence_key(att), att.get("symbol", ""))
         elif domain == "homework":
+            items = data.get("homework") or []
+            gateway_keys = {_homework_key(h) for h in items if h.get("gateway_only")}
+            if self._homework_gateway_answered:
+                self._seen_homework_gateway_keys = gateway_keys
+            else:
+                self._seen_homework_gateway_keys |= gateway_keys
             self._seen_homework_keys = dict.fromkeys(
-                _homework_key(h) for h in data.get("homework") or []
+                [*(_homework_key(h) for h in items), *self._seen_homework_gateway_keys]
             )
         elif domain == "schedule":
             self._seen_schedule_keys = dict.fromkeys(
@@ -747,7 +775,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
                 "attendance": self.client.async_get_attendance,
                 "announcements": self.client.async_get_announcements,
-                "homework": self.client.async_get_homework,
+                "homework": self._fetch_homework,
                 "notes": self.client.async_get_notes,
                 "attendance_stats": self.client.async_get_attendance_stats,
                 "lesson_topics": self.client.async_get_completed_lessons,
@@ -1154,6 +1182,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 getattr(self, f"_emit_{domain}")(data.get(domain))
             self._seed_domain(domain, data)
+            if domain == "homework" and self._homework_gateway_answered:
+                self._seeded.add(_HOMEWORK_GATEWAY_SEEDED)
         if "schedule" in fetched_ok:
             self._schedule_months = horizon
 
@@ -1304,11 +1334,52 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "previous": previous,
             })
 
+    async def _fetch_homework(self) -> list[dict[str, Any]] | None:
+        """Lista HTML zadan scalona z trescia z gateway API (jesli dostepna).
+
+        `None` tylko gdy zawiodla lista HTML (wtedy koordynator zostaje przy
+        cache, a gateway nie jest pytany). Gateway bez odpowiedzi (`None` albo
+        `GATEWAY_BLOCKED`) nie psuje cyklu: zostaja pozycje HTML oraz tresc
+        i pozycje tylko-z-gateway z poprzedniego cyklu. Pusta lista gateway to
+        naprawde brak zadan od nauczycieli. Przy wylaczniku lista jest czystym
+        HTML (bez danych z poprzedniego cyklu). Do logu trafiaja same liczniki.
+        """
+        self._homework_gateway_answered = False
+        html = await self.client.async_get_homework()
+        if html is None:
+            return None
+        gateway = None
+        if _HOMEWORK_GATEWAY_ENABLED:
+            gateway = await self.client.async_get_homework_assignments()
+        self._homework_gateway_answered = isinstance(gateway, list)
+        previous = (self.data or {}).get("homework") if _HOMEWORK_GATEWAY_ENABLED else None
+        merged, stats = merge_homework(
+            html, gateway, _today(), previous, _HOMEWORK_DAYS_AHEAD,
+        )
+        if stats is None:
+            if _HOMEWORK_GATEWAY_ENABLED:
+                _LOGGER.debug(
+                    "Homework gateway: blocked/unavailable, HTML only (%d)", len(html)
+                )
+        elif not stats["aligned"]:
+            _LOGGER.debug(
+                "Homework gateway: ids not aligned (html=%d), HTML only", len(html)
+            )
+        else:
+            _LOGGER.debug(
+                "Homework gateway: matched=%d gateway_only=%d html_only=%d unread=%d",
+                stats["matched"], stats["gateway_only"], stats["html_only"], stats["unread"],
+            )
+        return merged
+
     def _emit_homework(self, homework: list[dict] | None) -> None:
+        gateway_seeded = _HOMEWORK_GATEWAY_SEEDED in self._seeded
         for hw in homework or []:
             hw_key = _homework_key(hw)
             if hw_key not in self._seen_homework_keys:
                 _add_seen(self._seen_homework_keys, hw_key)
+                if hw.get("gateway_only") and not gateway_seeded:
+                    continue  # pierwsza odpowiedz gateway: tylko zapamietanie
                 _LOGGER.debug(
                     "New homework: %s %s (due %s)",
                     hw.get("subject"), hw.get("category"), hw.get("due_date"),
@@ -1318,6 +1389,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "category": hw.get("category", ""),
                     "teacher": hw.get("teacher", ""),
                     "topic": hw.get("topic", ""),
+                    "content": _short_description(hw.get("content", "")),
                     "task_date": hw.get("task_date", ""),
                     "due_date": hw.get("due_date"),
                     "days_until": days_until(hw.get("due_date")),

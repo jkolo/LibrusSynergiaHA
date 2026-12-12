@@ -54,6 +54,7 @@ def fake_client(mock_student_info):
     client.async_get_attendance = AsyncMock(return_value=[])
     client.async_get_homework = AsyncMock(return_value=[])
     client.async_get_notes = AsyncMock(return_value=[])
+    client.async_get_homework_assignments = AsyncMock(return_value=None)
     client.async_get_behavior = AsyncMock(return_value={})
     client.async_get_librus_averages = AsyncMock(return_value={})
     client.async_get_completed_lessons = AsyncMock(return_value=[])
@@ -517,12 +518,19 @@ async def test_repair_issue_auth_failed_on_libraryauth_error(
 # ---------------------------------------------------------------------------
 
 
-def _homework(subject: str = "Matematyka", due: str = "2026-10-02") -> dict:
+def _homework(
+    subject: str = "Matematyka", due: str = "2026-10-02", href: str = "1"
+) -> dict:
     return {
         "subject": subject, "category": "Zadanie domowe", "teacher": "Anna",
         "topic": "Funkcje", "task_date": "2026-09-25", "due_date": due,
-        "due_date_raw": f"{due} piątek", "days_until": 7, "href": "1",
+        "due_date_raw": f"{due} piątek", "days_until": 7, "href": href,
     }
+
+
+def _merged_homework(**over) -> dict:
+    """`_homework()` po scaleniu (bez gateway): znormalizowane id + zrodlo HTML."""
+    return {**_homework(), "id": "1", "source": "html", **over}
 
 
 def _schedule_event(title: str = "Wycieczka", date: str = "2026-10-05") -> dict:
@@ -545,7 +553,7 @@ async def test_homework_in_data_and_first_run_seeds_only(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.data["homework"] == [_homework()]
+    assert coordinator.data["homework"] == [_merged_homework()]
     assert last_event(coordinator, "new_homework") is None
     assert last_event(coordinator, "new_schedule_event") is None
 
@@ -558,7 +566,7 @@ async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client, set
     await hass.async_block_till_done()
 
     fake_client.async_get_homework = AsyncMock(
-        return_value=[_homework(), _homework("Polski", "2026-10-03")]
+        return_value=[_homework(), _homework("Polski", "2026-10-03", "2")]
     )
     await coordinator.async_refresh()
     await hass.async_block_till_done()
@@ -569,6 +577,7 @@ async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client, set
         "category": "Zadanie domowe",
         "teacher": "Anna",
         "topic": "Funkcje",
+        "content": "",
         "task_date": "2026-09-25",
         "due_date": "2026-10-03",
         "days_until": 3,
@@ -622,7 +631,7 @@ async def test_homework_none_keeps_cached(hass: HomeAssistant, fake_client):
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert coordinator.data["homework"] == [_homework()]
+    assert coordinator.data["homework"] == [_merged_homework()]
 
 
 async def test_upgrade_cache_without_homework_does_not_fire(
@@ -641,15 +650,274 @@ async def test_upgrade_cache_without_homework_does_not_fire(
     await hass.async_block_till_done()
 
     assert last_event(coordinator, "new_homework") is None
-    assert coordinator.data["homework"] == [_homework()]
+    assert coordinator.data["homework"] == [_merged_homework()]
 
     # Kolejne nowe zadanie już normalnie emituje event.
     fake_client.async_get_homework = AsyncMock(
-        return_value=[_homework(), _homework("Polski", "2026-10-03")]
+        return_value=[_homework(), _homework("Polski", "2026-10-03", "2")]
     )
     await coordinator.async_refresh()
     await hass.async_block_till_done()
     assert last_event(coordinator, "new_homework")["subject"] == "Polski"
+
+
+def _assignment(id_: str = "1", **over) -> dict:
+    a = {
+        "id": id_, "topic": "Funkcje", "content": "Zrob zadania 1-5 ze strony 40.",
+        "subject": "Matematyka", "category": "Zadanie domowe", "teacher": "Anna",
+        "task_date": "2026-09-25", "due_date": "2026-10-02", "read": False,
+    }
+    a.update(over)
+    return a
+
+
+async def _refresh(hass, coordinator):
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+
+async def test_homework_gets_content_from_gateway(hass: HomeAssistant, fake_client, set_now):
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(
+        return_value=[_assignment("1"), _assignment("7", due_date="2026-10-10", topic="Tylko GW")]
+    )
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+
+    by_id = {h["id"]: h for h in coordinator.data["homework"]}
+    assert by_id["1"]["content"] == "Zrob zadania 1-5 ze strony 40."
+    assert by_id["1"]["source"] == "gateway"
+    assert by_id["7"]["source"] == "gateway" and by_id["7"]["topic"] == "Tylko GW"
+
+
+async def test_homework_gateway_blocked_account_stays_html(
+    hass: HomeAssistant, fake_client, set_now
+):
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=[])
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+
+    assert coordinator.data["homework"] == [_merged_homework()]
+
+
+async def test_homework_gateway_none_keeps_previous_content(
+    hass: HomeAssistant, fake_client, set_now
+):
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=[_assignment("1")])
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=None)
+    await _refresh(hass, coordinator)
+
+    item = coordinator.data["homework"][0]
+    assert item["content"] == "Zrob zadania 1-5 ze strony 40."
+    assert item["source"] == "gateway"
+    assert "homework" in coordinator._seeded  # gateway None nie psuje seedowania
+
+
+async def test_homework_html_failure_keeps_cache_and_skips_gateway(
+    hass: HomeAssistant, fake_client, set_now
+):
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=[_assignment("1")])
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+
+    fake_client.async_get_homework = AsyncMock(return_value=None)
+    fake_client.async_get_homework_assignments.reset_mock()
+    await _refresh(hass, coordinator)
+
+    assert coordinator.data["homework"][0]["content"]
+    fake_client.async_get_homework_assignments.assert_not_called()
+
+
+async def test_homework_kill_switch_does_not_call_gateway(
+    hass: HomeAssistant, fake_client, set_now, monkeypatch
+):
+    import custom_components.librus_apix.coordinator as coord_module
+
+    monkeypatch.setattr(coord_module, "_HOMEWORK_GATEWAY_ENABLED", False)
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=[_assignment("1")])
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+
+    fake_client.async_get_homework_assignments.assert_not_called()
+    assert coordinator.data["homework"] == [_merged_homework()]
+
+
+async def test_homework_retitle_is_not_a_new_event(hass: HomeAssistant, fake_client, set_now):
+    """Klucz zadania to id, nie temat: przemianowanie nie daje new_homework."""
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+
+    retitled = {**_homework(), "topic": "Funkcje - poprawione", "due_date_raw": "2026-10-02 pt"}
+    fake_client.async_get_homework = AsyncMock(return_value=[retitled])
+    await _refresh(hass, coordinator)
+    assert last_event(coordinator, "new_homework") is None
+
+
+async def test_new_homework_event_carries_short_content(
+    hass: HomeAssistant, fake_client, set_now
+):
+    set_now("2026-09-30 12:00:00")
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(
+        return_value=[_assignment("1", content="x" * 900)]
+    )
+    await _refresh(hass, coordinator)
+
+    payload = last_event(coordinator, "new_homework")
+    assert len(payload["content"]) == 500 and payload["content"].endswith("…")
+
+
+async def test_homework_stats_log_has_counts_only(
+    hass: HomeAssistant, fake_client, set_now, caplog
+):
+    import logging
+
+    set_now("2026-09-30 12:00:00")
+    secret = "TAJNA-TRESC-ZADANIA"
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(
+        return_value=[
+            _assignment("1", content=secret),
+            _assignment("7", due_date="2026-10-10", content=secret),
+        ]
+    )
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    with caplog.at_level(logging.DEBUG, logger="custom_components.librus_apix"):
+        await _refresh(hass, coordinator)
+
+    lines = [r.getMessage() for r in caplog.records if "Homework gateway" in r.getMessage()]
+    assert lines == ["Homework gateway: matched=1 gateway_only=1 html_only=0 unread=2"]
+    assert secret not in caplog.text
+
+
+def _hw_events(coordinator) -> list[dict]:
+    return coordinator.consume_pending_events("new_homework")
+
+
+async def test_blocked_gateway_keeps_gateway_only_items_without_refiring(
+    hass: HomeAssistant, fake_client, set_now
+):
+    """(A) blokada modulu nie moze wyrzucic pozycji tylko-z-gateway z listy ani ze
+    zbioru widzianych — po odblokowaniu nie wracaja jako nowe."""
+    from custom_components.librus_apix.homework_merge import GATEWAY_BLOCKED
+
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    gw = [_assignment("1"), _assignment("7", due_date="2026-10-10", topic="Tylko GW")]
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=gw)
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)  # seed
+    await _refresh(hass, coordinator)
+    assert _hw_events(coordinator) == []
+
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=GATEWAY_BLOCKED)
+    await _refresh(hass, coordinator)
+    ids = {h["id"] for h in coordinator.data["homework"]}
+    assert ids == {"1", "7"}  # pozycja tylko-z-gateway przetrwala blokade
+    assert _hw_events(coordinator) == []
+
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=gw)
+    await _refresh(hass, coordinator)
+    assert _hw_events(coordinator) == []
+
+
+async def test_gateway_unanswered_in_seeding_cycle_does_not_fire_later(
+    hass: HomeAssistant, fake_client, set_now
+):
+    """(B) pierwszy cykl bez odpowiedzi gateway; kolejny z gateway-only tylko
+    seeduje pozycje tylko-z-gateway, dopiero nastepne nowe daja zdarzenie."""
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=None)
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)  # seed z samego HTML
+
+    gw = [_assignment("1"), _assignment("7", due_date="2026-10-10")]
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=gw)
+    await _refresh(hass, coordinator)
+    assert _hw_events(coordinator) == []  # pierwsza odpowiedz gateway: tylko seed
+    assert "homework_gateway" in coordinator._seeded
+
+    gw2 = gw + [_assignment("8", due_date="2026-10-11", topic="Nowe")]
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=gw2)
+    await _refresh(hass, coordinator)
+    events = _hw_events(coordinator)
+    assert [e["topic"] for e in events] == ["Nowe"]
+
+
+async def test_kill_switch_over_several_cycles_is_pure_html(
+    hass: HomeAssistant, fake_client, set_now, monkeypatch
+):
+    import custom_components.librus_apix.coordinator as coord_module
+
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(
+        return_value=[_assignment("1"), _assignment("7", due_date="2026-10-10")]
+    )
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await _refresh(hass, coordinator)
+    assert {h["id"] for h in coordinator.data["homework"]} == {"1", "7"}
+
+    monkeypatch.setattr(coord_module, "_HOMEWORK_GATEWAY_ENABLED", False)
+    for _ in range(3):
+        await _refresh(hass, coordinator)
+        assert coordinator.data["homework"] == [_merged_homework()]  # zero duchow
+
+
+async def test_misaligned_gateway_ids_keep_html_only(
+    hass: HomeAssistant, fake_client, set_now, caplog
+):
+    import logging
+
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(
+        return_value=[_assignment("900"), _assignment("901", due_date="2026-10-10")]
+    )
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    with caplog.at_level(logging.DEBUG, logger="custom_components.librus_apix"):
+        await _refresh(hass, coordinator)
+        await _refresh(hass, coordinator)
+    assert coordinator.data["homework"] == [_merged_homework()]
+    assert _hw_events(coordinator) == []
+    assert "ids not aligned" in caplog.text
+
+
+async def test_blocked_gateway_logs_unavailable_without_counters(
+    hass: HomeAssistant, fake_client, set_now, caplog
+):
+    import logging
+
+    from custom_components.librus_apix.homework_merge import GATEWAY_BLOCKED
+
+    set_now("2026-09-30 12:00:00")
+    fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
+    fake_client.async_get_homework_assignments = AsyncMock(return_value=GATEWAY_BLOCKED)
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    with caplog.at_level(logging.DEBUG, logger="custom_components.librus_apix"):
+        await _refresh(hass, coordinator)
+    text = caplog.text
+    assert "Homework gateway: blocked/unavailable" in text
+    assert "matched=" not in text
+    assert coordinator.data["homework"] == [_merged_homework()]
 
 
 # ---------------------------------------------------------------------------
