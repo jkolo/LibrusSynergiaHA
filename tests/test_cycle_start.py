@@ -67,3 +67,9 @@ async def test_setup_starts_reauth_when_credentials_rejected_twice(
     assert mock_config_entry.state is ConfigEntryState.SETUP_ERROR
     flows = hass.config_entries.flow.async_progress_by_handler("librus_apix")
     assert any(f["context"]["source"] == "reauth" for f in flows)
+
+
+def test_dead_attendance_frequency_fetcher_removed():
+    from custom_components.librus_apix import LibrusApiClient
+
+    assert not hasattr(LibrusApiClient, "async_get_attendance_frequency")

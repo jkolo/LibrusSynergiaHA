@@ -29,7 +29,7 @@ from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 from librus_apix import urls as librus_urls
 from librus_apix.announcements import get_announcements
-from librus_apix.attendance import get_attendance, get_attendance_frequency
+from librus_apix.attendance import get_attendance
 from librus_apix.client import Client, Token, new_client
 from librus_apix.exceptions import (
     AuthorizationError,
@@ -1439,19 +1439,6 @@ class LibrusApiClient:
             return flat
 
         return await self._with_retry("attendance", _work)
-
-    async def async_get_attendance_frequency(
-        self,
-    ) -> tuple[float, float, float] | None:
-        """Procent obecności jako (semestr_1, semestr_2, ogółem).
-
-        Tuple of three floats; gdy biblioteka zwraca brak danych — None.
-        """
-
-        def _work(client: Client) -> tuple[float, float, float]:
-            return get_attendance_frequency(client)
-
-        return await self._with_retry("attendance_frequency", _work)
 
     async def async_get_announcements(self) -> list[dict[str, Any]] | None:
         """Pobierz ogłoszenia systemowe szkoły.
