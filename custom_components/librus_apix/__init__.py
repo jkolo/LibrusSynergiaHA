@@ -760,6 +760,8 @@ class LibrusApiClient:
         self._auth_state = auth_state or AuthState()
         # Cykl mial fetchery pominiete z powodu logowania/przerwy (patrz koordynator).
         self._login_skipped = False
+        # Sekcje (np. "schedule"), ktorych ostatnie pobranie bylo czesciowe.
+        self._partial: set[str] = set()
         self._rng = rng or random.Random()
         # Konto bez modulu ocen (LukMaverick/LibrusSynergiaHA#10) — loguj raz.
         self._grades_module_missing = False
@@ -820,6 +822,11 @@ class LibrusApiClient:
     @property
     def _no_access_count(self) -> dict[str, int]:
         return self._auth_state.no_access_count
+
+    def take_partial(self) -> set[str]:
+        """Sekcje z czesciowym pobraniem od ostatniego odbioru (czysci)."""
+        partial, self._partial = self._partial, set()
+        return partial
 
     def take_login_skipped(self) -> bool:
         """Czy od ostatniego odbioru jakis fetcher pominieto przez logowanie/przerwe."""
@@ -1228,6 +1235,7 @@ class LibrusApiClient:
             month_year_pairs.append((target.month, target.year))
 
         def _work(client: Client) -> list[dict[str, Any]]:
+            self._partial.discard("schedule")
             events_raw: list[tuple[int, int, int, Any]] = []
             failed_months: list[tuple[int, int]] = []
             for idx, (month, year) in enumerate(month_year_pairs):
@@ -1338,6 +1346,8 @@ class LibrusApiClient:
 
             if failed_months and len(failed_months) == len(month_year_pairs):
                 raise RuntimeError("schedule: every month failed")
+            if failed_months:
+                self._partial.add("schedule")
             # Nieudany miesiac: wpisy z poprzedniej listy z tego miesiaca.
             for month, year in failed_months:
                 prefix = f"{year:04d}-{month:02d}-"
@@ -1461,6 +1471,7 @@ class LibrusApiClient:
         monday = today - timedelta(days=today.weekday())
 
         def _work(client: Client) -> list[dict[str, Any]]:
+            self._partial.discard("timetable")
             lessons: list[dict[str, Any]] = []
             failed_weeks: list[_date] = []
             for week_offset in range(weeks_ahead):
@@ -1500,6 +1511,8 @@ class LibrusApiClient:
 
             if failed_weeks and len(failed_weeks) == weeks_ahead:
                 raise RuntimeError("timetable: every week failed")
+            if failed_weeks:
+                self._partial.add("timetable")
             # Nieudany tydzien: lekcje z poprzedniej listy z tego tygodnia.
             for week_monday in failed_weeks:
                 first, last = week_monday.isoformat(), (week_monday + timedelta(days=6)).isoformat()

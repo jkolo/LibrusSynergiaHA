@@ -432,6 +432,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             off_school_multiplier=multiplier,
             now=now,
         )
+        # Po pierwszym odrzuceniu hasla nastepna proba w oknie backoffu, nie
+        # za pelny interwal — prawdziwie zmienione haslo nie czeka godzinami.
+        retry = self.client.credential_retry_delay()
+        if isinstance(retry, (int, float)) and not isinstance(retry, bool):
+            delay = float(retry)
         _LOGGER.debug(
             "Next Librus refresh in %.1f s (humanize=%s, school_day=%s)",
             delay, humanize, school_day_now,
@@ -604,14 +609,44 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     attendance, announcements, homework, notes, stats, topics,
                 )
             )
+            # Cykl, w ktorym fetchery pominieto przez logowanie/przerwe, nie mowi
+            # nic o parserze — nie liczymy go (ani nie zerujemy licznika).
+            login_skipped = self.client.take_login_skipped() is True
             if all_none:
-                self._consecutive_total_failures += 1
-                if self._consecutive_total_failures >= _LIB_OUTDATED_THRESHOLD:
-                    self._create_issue_lib_outdated()
+                if not login_skipped:
+                    self._consecutive_total_failures += 1
+                    if self._consecutive_total_failures >= _LIB_OUTDATED_THRESHOLD:
+                        self._create_issue_lib_outdated()
             else:
                 if self._consecutive_total_failures > 0:
                     self._clear_issue(ISSUE_LIB_OUTDATED)
                 self._consecutive_total_failures = 0
+
+            # Dziedziny z udanym pobraniem (None = awaria, dane z cache). Pierwsze
+            # udane pobranie dziedziny tylko ja zapamietuje (patrz _enqueue_events).
+            # Czesciowe pobranie (brak miesiaca/tygodnia) nie liczy sie jako
+            # udane w tym cyklu — nie wolno seedowac z niepelnych danych.
+            partial = self.client.take_partial()
+            partial = partial if isinstance(partial, (set, frozenset)) else set()
+            fetched_ok = {
+                domain for domain, ok in (
+                    ("messages", messages is not None),
+                    ("grades", grades is not None),
+                    (
+                        "upcoming_exams",
+                        schedule_all is not None and "schedule" not in partial,
+                    ),
+                    (
+                        "schedule",
+                        schedule_all is not None and "schedule" not in partial,
+                    ),
+                    ("announcements", announcements is not None),
+                    ("attendance", attendance is not None),
+                    ("homework", homework is not None),
+                    ("notes", notes is not None),
+                    ("behavior", behavior is not None and grades is not None),
+                ) if ok
+            }
 
             if grades is None:
                 # Fall back to cached grades if available; refresh other slots
@@ -624,7 +659,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.warning(
                     "Failed to fetch grades — using cached values"
                 )
-                return {
+                result = {
                     "student_info": student_info or prev.get("student_info"),
                     "grades": prev.get("grades", []),
                     "grades_by_subject": prev.get("grades_by_subject", {}),
@@ -669,6 +704,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "lesson_topics": topics_list,
                     "current_semester": current_semester,
                 }
+                # Reszta sekcji dziala normalnie: zdarzenia (poza ocenami i
+                # zachowaniem), cache i koniec "first run".
+                self._finish_cycle(
+                    result, fetched_ok - {"grades", "behavior"}, full=False
+                )
+                return result
 
             # Group grades by subject and tag fresh ones. Wszystkie nowe
             # pola (value/weight/description/title/counts) propagowane są
@@ -743,39 +784,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "current_semester": current_semester,
             }
 
-            # Dziedziny z udanym pobraniem (None = awaria, dane z cache). Pierwsze
-            # udane pobranie dziedziny tylko ja zapamietuje (patrz _enqueue_events).
-            fetched_ok = {
-                domain for domain, ok in (
-                    ("messages", messages is not None),
-                    ("grades", True),  # galaz "oceny None" wyszla wyzej
-                    ("upcoming_exams", schedule_all is not None),
-                    ("schedule", schedule_all is not None),
-                    ("announcements", announcements is not None),
-                    ("attendance", attendance is not None),
-                    ("homework", homework is not None),
-                    ("notes", notes is not None),
-                    ("behavior", behavior is not None),
-                ) if ok
-            }
-            self._enqueue_events(result, fetched_ok)
-            self._first_run = False
-
-            if self.read_messages_store is not None:
-                active_hrefs = {m.get("href") for m in annotated_messages if m.get("href")}
-                self.hass.async_create_task(
-                    self.read_messages_store.async_purge_stale(active_hrefs)
-                )
-
-            # Successful refresh: clear the auth repair issue if present.
-            self._clear_issue(ISSUE_AUTH_FAILED)
-            self._last_full_refresh = dt_util.utcnow()
-            if self.data_store is not None:
-                self.hass.async_create_task(
-                    self.data_store.async_save(
-                        result, self._last_full_refresh, seeded=self._seeded
-                    )
-                )
+            self._finish_cycle(result, fetched_ok, full=True)
             return result
 
         except LibrusMaintenanceError:
@@ -802,6 +811,31 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Pule polaczen zyja tylko w obrebie cyklu — po 2 h przerwy
             # i tak bylyby martwe.
             self.client.close_connections()
+
+    def _finish_cycle(
+        self, result: dict[str, Any], fetched_ok: set[str], *, full: bool
+    ) -> None:
+        """Wspolny koniec udanego cyklu: zdarzenia, cache, issue, first_run."""
+        self._enqueue_events(result, fetched_ok)
+        self._first_run = False
+
+        if self.read_messages_store is not None:
+            active_hrefs = {
+                m.get("href") for m in result.get("messages", []) if m.get("href")
+            }
+            self.hass.async_create_task(
+                self.read_messages_store.async_purge_stale(active_hrefs)
+            )
+
+        # Successful refresh: clear the auth repair issue if present.
+        self._clear_issue(ISSUE_AUTH_FAILED)
+        saved_at = dt_util.utcnow()
+        if full:
+            self._last_full_refresh = saved_at
+        if self.data_store is not None:
+            self.hass.async_create_task(
+                self.data_store.async_save(result, saved_at, seeded=self._seeded)
+            )
 
     def consume_pending_event(self, key: str) -> dict[str, Any] | None:
         """Pop and return the latest payload for `key` (or None).
