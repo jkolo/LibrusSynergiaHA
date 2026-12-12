@@ -158,10 +158,11 @@ async def test_27_pages_last_7_in_cache_stops_at_page_20(hass, client):
         result = await client.async_get_messages(known_hrefs=known)
     # Fetched pages 0..20 (stops after first hit on page 20)
     assert mock_received.call_count == 21
-    # Returns only new messages (pages 0-19)
-    assert len(result) == 20 * 5
-    for href in _hrefs(result):
-        assert href not in known
+    # Pages 0-19 are new; page 20 is returned whole (fresh values for known ones)
+    assert len(result) == 21 * 5
+    assert [h for h in _hrefs(result) if h not in known] == [
+        f"p{p}_m{m}" for p in range(20) for m in range(5)
+    ]
 
 
 async def test_stops_after_page_with_last_known_message(hass, client):
@@ -175,8 +176,7 @@ async def test_stops_after_page_with_last_known_message(hass, client):
     with p_max, p_recv:
         result = await client.async_get_messages(known_hrefs=frozenset(["known_x"]))
     assert mock_received.call_count == 2  # page2 never fetched
-    assert _hrefs(result) == ["new_0", "new_1", "new_2"]
-    assert "known_x" not in _hrefs(result)
+    assert _hrefs(result) == ["new_0", "new_1", "new_2", "known_x"]
 
 
 async def test_stops_immediately_when_first_msg_on_page_is_known(hass, client):
@@ -190,8 +190,8 @@ async def test_stops_immediately_when_first_msg_on_page_is_known(hass, client):
     with p_max, p_recv:
         result = await client.async_get_messages(known_hrefs=frozenset(["known_x"]))
     assert mock_received.call_count == 2
-    # new_2 comes after known_x on page1 — should NOT be returned
-    assert _hrefs(result) == ["new_0", "new_1"]
+    # the whole boundary page is returned (fresh unread flags), paging stops
+    assert _hrefs(result) == ["new_0", "new_1", "known_x", "new_2"]
 
 
 async def test_all_messages_already_known_returns_empty(hass, client):
@@ -201,18 +201,18 @@ async def test_all_messages_already_known_returns_empty(hass, client):
     p_recv = patch("custom_components.librus_apix.get_received", return_value=page0)
     with p_max, p_recv:
         result = await client.async_get_messages(known_hrefs=frozenset(["a", "b", "c"]))
-    assert result == []
+    assert _hrefs(result) == ["a", "b", "c"]
 
 
 async def test_mixed_known_unknown_on_same_page(hass, client):
     """Page has both known and unknown messages before the known one."""
     page0 = _make_page(["new_0", "known_1", "new_2"])
-    # known_1 is in the middle; new_2 comes after — should NOT be returned
+    # known_1 is in the middle; the whole page is returned with fresh values
     p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=0)
     p_recv = patch("custom_components.librus_apix.get_received", return_value=page0)
     with p_max, p_recv:
         result = await client.async_get_messages(known_hrefs=frozenset(["known_1"]))
-    assert _hrefs(result) == ["new_0"]
+    assert _hrefs(result) == ["new_0", "known_1", "new_2"]
 
 
 async def test_empty_page_mid_way_stops_iteration(hass, client):
@@ -244,7 +244,7 @@ async def test_single_known_message_returns_empty(hass, client):
     p_recv = patch("custom_components.librus_apix.get_received", return_value=page0)
     with p_max, p_recv:
         result = await client.async_get_messages(known_hrefs=frozenset(["already_known"]))
-    assert result == []
+    assert _hrefs(result) == ["already_known"]
 
 
 async def test_known_hrefs_none_fetches_all_pages(hass, client):
@@ -269,7 +269,7 @@ async def test_known_href_on_page_0_stops_immediately(hass, client):
     with p_max, p_recv:
         result = await client.async_get_messages(known_hrefs=frozenset(["known_old"]))
     assert mock_received.call_count == 1
-    assert _hrefs(result) == ["new_0"]
+    assert _hrefs(result) == ["new_0", "known_old"]
 
 
 async def test_message_fields_mapped_correctly(hass, client):
@@ -290,3 +290,53 @@ async def test_message_fields_mapped_correctly(hass, client):
     assert m["date"] == "2025-05-01"
     assert m["unread"] is True
     assert m["has_attachment"] is True
+
+
+async def test_known_message_returns_fresh_unread(hass, client):
+    """A known message on a fetched page comes back with its current unread flag."""
+    read = _msg("known_x")
+    read.unread = False
+    p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=0)
+    p_recv = patch("custom_components.librus_apix.get_received", return_value=[read])
+    with p_max, p_recv:
+        result = await client.async_get_messages(known_hrefs=frozenset(["known_x"]))
+    assert result[0]["unread"] is False
+
+
+async def test_pages_past_boundary_until_cached_unread_seen(hass, client):
+    """Cached unread message pushed to page 2 is re-fetched, paging capped."""
+    pages = [_make_page([f"p{p}_{m}" for m in range(2)]) for p in range(8)]
+    known = frozenset(h.href for pg in pages[1:] for h in pg)
+    mock_received = MagicMock(side_effect=pages)
+    p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=7)
+    p_recv = patch("custom_components.librus_apix.get_received", mock_received)
+    with p_max, p_recv:
+        result = await client.async_get_messages(
+            known_hrefs=known, unread_hrefs=frozenset(["p2_1"])
+        )
+    # page 0 has no known message? p0 is new; page 1 is the boundary; unread on page 2
+    assert mock_received.call_count == 3
+    assert "p2_1" in _hrefs(result)
+
+
+async def test_paging_past_boundary_is_capped(hass, client):
+    pages = [_make_page([f"p{p}_0"]) for p in range(20)]
+    known = frozenset(h.href for pg in pages for h in pg)
+    mock_received = MagicMock(side_effect=pages)
+    p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=19)
+    p_recv = patch("custom_components.librus_apix.get_received", mock_received)
+    with p_max, p_recv:
+        await client.async_get_messages(
+            known_hrefs=known, unread_hrefs=frozenset(["gone_from_all_pages"])
+        )
+    assert mock_received.call_count == 5
+
+
+async def test_no_extra_paging_without_cached_unread(hass, client):
+    pages = [_make_page(["a", "known"]), _make_page(["b"])]
+    mock_received = MagicMock(side_effect=pages)
+    p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=1)
+    p_recv = patch("custom_components.librus_apix.get_received", mock_received)
+    with p_max, p_recv:
+        await client.async_get_messages(known_hrefs=frozenset(["known"]), unread_hrefs=frozenset())
+    assert mock_received.call_count == 1

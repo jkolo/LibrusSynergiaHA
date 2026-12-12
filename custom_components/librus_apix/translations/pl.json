@@ -187,6 +187,12 @@
     },
     "message_fetch_failed": {
       "message": "Nie udało się pobrać treści wiadomości '{href}'. Librus mógł zmienić strukturę HTML."
+    },
+    "attachment_download_failed": {
+      "message": "Nie udało się pobrać załącznika {url}."
+    },
+    "invalid_attachment_url": {
+      "message": "Adres załącznika musi mieć postać /wiadomosci/pobierz_zalacznik/<id wiadomości>/<id załącznika>."
     }
   },
   "issues": {

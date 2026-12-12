@@ -530,6 +530,6 @@ async def test_on_demand_wrappers_close_connections(api) -> None:
     with patch.object(api, "close_connections") as close:
         api._with_retry = AsyncMock(return_value=None)
         await api.async_get_message_content("1")
-        await api.async_download_attachment("/x")
+        await api.async_download_attachment("/wiadomosci/pobierz_zalacznik/1/2")
 
     assert close.call_count == 2

@@ -187,6 +187,12 @@
     },
     "message_fetch_failed": {
       "message": "Could not fetch content for message {href}. Librus may have changed its HTML structure."
+    },
+    "attachment_download_failed": {
+      "message": "Could not download the attachment {url}."
+    },
+    "invalid_attachment_url": {
+      "message": "The attachment URL must be of the form /wiadomosci/pobierz_zalacznik/<message id>/<attachment id>."
     }
   },
   "issues": {

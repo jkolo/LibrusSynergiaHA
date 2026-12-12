@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 import hashlib
+import re
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
@@ -315,6 +316,44 @@ def _timetable_changes(timetable: list[dict] | None) -> dict[tuple, dict]:
 
 
 _is_recent = is_recent
+
+
+_MESSAGE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _merge_messages(
+    previous: list[dict[str, Any]], fresh: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Scal wiadomosci z delta-fetchu z poprzednimi po `href`.
+
+    Swieze wartosci (np. `unread`) wygrywaja; pola tylko lokalne ze starego
+    wpisu zostaja; duplikaty swiezych (pierwsze wystapienie) sa usuwane.
+    Wpisy z historii, ktorych nie ma w swiezych, a ktore sa NOWSZE od
+    najstarszej pobranej wiadomosci (data scisle wieksza), zostaly usuniete
+    w Librusie i wypadaja. Kolejnosc: swieze, potem reszta historii.
+    """
+    unique: dict[Any, dict[str, Any]] = {}
+    for m in fresh or []:
+        unique.setdefault(m.get("href"), m)
+    fresh_list = list(unique.values())
+    old_by_href = {m.get("href"): m for m in previous}
+    merged = [{**old_by_href.get(m.get("href"), {}), **m} for m in fresh_list]
+
+    dates = [
+        str(m.get("date", "")) for m in fresh_list
+        if _MESSAGE_DATE_RE.match(str(m.get("date", "")))
+    ]
+    oldest = min(dates) if dates else None
+
+    def _deleted(m: dict[str, Any]) -> bool:
+        date = str(m.get("date", ""))
+        return (
+            oldest is not None
+            and bool(_MESSAGE_DATE_RE.match(date))
+            and date > oldest
+        )
+
+    return merged + [m for m in previous if m.get("href") not in unique and not _deleted(m)]
 
 
 def _add_seen(items: dict[Any, None], key: Any) -> None:
@@ -688,7 +727,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         m.get("href")
                         for m in (self.data or {}).get("messages", [])
                         if m.get("href")
-                    )
+                    ),
+                    unread_hrefs=frozenset(
+                        m.get("href")
+                        for m in (self.data or {}).get("messages", [])
+                        if m.get("href") and m.get("unread")
+                    ),
                 ),
                 # Fetch the full schedule once: sensor.zapowiedzi uses only
                 # exam events, calendar.terminarz uses everything.
@@ -884,11 +928,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "grades": prev.get("grades", []),
                     "grades_by_subject": prev.get("grades_by_subject", {}),
                     "messages": self._annotate_messages(
-                        (messages or [])
-                        + [
-                            m for m in prev.get("messages", [])
-                            if m.get("href") not in {x.get("href") for x in (messages or [])}
-                        ]
+                        _merge_messages(prev.get("messages", []), messages)
                     ),
                     "upcoming_exams": (
                         upcoming_exams
@@ -979,12 +1019,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Delta fetch: messages contains only NEW entries. Merge with
             # previously cached ones (deduplicated by href) so the full inbox
             # history is preserved across syncs.
-            new_msgs = messages if messages is not None else []
-            new_hrefs = {m.get("href") for m in new_msgs}
-            prev_messages = (self.data or {}).get("messages", [])
-            old_msgs = [m for m in prev_messages if m.get("href") not in new_hrefs]
-            merged_messages = new_msgs + old_msgs
-            annotated_messages = self._annotate_messages(merged_messages)
+            annotated_messages = self._annotate_messages(
+                _merge_messages((self.data or {}).get("messages", []), messages)
+            )
             exams_list = _keep(upcoming_exams, "upcoming_exams")
             schedule_list = _keep(schedule_all, "schedule")
             attendance_list = _keep(attendance, "attendance")
@@ -1123,9 +1160,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _emit_messages(self, messages: list[dict] | None) -> None:
         # Od najstarszej: limit kolejki odrzuca najstarsze, a ostatni element
         # (last_event) to najnowsza wiadomosc.
+        # Nowosc = href spoza pelnej historii w `self.data` (jeszcze poprzedni
+        # cykl) i spoza zbioru widzianych.
+        history = {m.get("href") for m in (self.data or {}).get("messages", [])}
         for msg in reversed(messages or []):
             href = msg.get("href", "")
-            if href and href not in self._seen_message_hrefs:
+            if href and href not in self._seen_message_hrefs and href not in history:
                 _add_seen(self._seen_message_hrefs, href)
                 _LOGGER.debug("New message: %s", msg.get("title"))
                 payload: dict[str, Any] = {
