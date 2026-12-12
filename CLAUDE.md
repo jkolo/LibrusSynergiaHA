@@ -168,6 +168,10 @@ Lista HTML (`get_attendance`) ma tylko nieobecności/spóźnienia/zwolnienia —
 
 `async_get_messages` używa `get_received` i wyciąga tylko `author`, `title`, `date`, `href`, `unread`, `has_attachment`. **Nie wołaj funkcji `get_message_content` / nie otwieraj `href`** — to oznaczyłoby wiadomość jako przeczytaną w Librusie, a użytkownik zauważy. Komentarz w README ostrzega o tym; zachowaj tę umowę przy rozszerzaniu.
 
+`async_get_messages` pobiera przyrostowo (strony od najnowszej, stop po stronie ze znanym `href`) i zwraca **wszystkie** wiadomości z pobranych stron — nowe i znane ze świeżymi wartościami (`unread`), bez dodatkowych zapytań. Koordynator scala po `href` (`_merge_messages`: świeże wygrywa, pola tylko lokalne zostają, `notification_dismissed` liczy `_annotate_messages` ze store). O „nowości” wiadomości decyduje brak `href` zarówno w `_seen_message_hrefs`, jak i w pełnej historii `self.data["messages"]` (poprzedni cykl).
+
+**Załączniki** (`download_attachment` / `async_download_attachment`): adres po zdjęciu `https://synergia.librus.pl` musi pasować do `^/wiadomosci/pobierz_zalacznik/\d+/\d+$` (`attachment_path`) — inaczej `ServiceValidationError` (`invalid_attachment_url`) i zero zapytań. Przekierowania idą ręcznie (`allow_redirects=False`, ≤ 3 kroki, tylko https `librus.pl`/`*.librus.pl`, `_is_librus_url`), więc ciasteczka sesji nie trafiają na obcy host. Odpowiedź `text/html` albo ciało zaczynające się od `<html`/`<!DOCTYPE` to błąd (`attachment_download_failed`); nazwa pliku z `email.message.Message.get_filename()` (RFC 2231), oczyszczona ze ścieżek i `..`.
+
 ### Parsery planu i terminarza
 
 `async_get_timetable_events` i `async_get_schedule_events` czytają HTML **własnymi parserami** (`timetable_parser.parse_week`, `schedule_parser.parse_month`; czyste funkcje HTML → dane, z `no_access_check` — `TokenError` przechodzi do `_with_retry`), a nie `librus_apix.timetable`/`schedule`. Zapytanie (`_fetch_timetable_week`, `_fetch_schedule_month`) robi `client.post` poza `try`.

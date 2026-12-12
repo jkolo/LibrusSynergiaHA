@@ -1544,16 +1544,18 @@ class LibrusApiClient:
     async def async_get_messages(
         self, known_hrefs: frozenset[str] | None = None
     ) -> list[dict[str, Any]] | None:
-        """Get new inbox messages from Librus (delta fetch).
+        """Get inbox message headers from Librus (delta fetch).
 
         Only headers are returned — body NOT fetched to avoid marking as read.
-        Iterates pages 0..max_page; stops at the first page containing a message
-        whose href is already in known_hrefs (previous sync). Returns only the
-        messages that are newer than any known href.
+        Iterates pages 0..max_page; stops after the first page containing a
+        message whose href is already in known_hrefs (previous sync). Returns
+        every message of the pages fetched — new ones and known ones with
+        their current values (e.g. `unread`) — so the coordinator can merge
+        by href without extra requests.
         """
         def _work(client: Client) -> list[dict[str, Any]]:
             max_page = get_max_page_number(client)
-            new_messages: list[dict[str, Any]] = []
+            messages: list[dict[str, Any]] = []
             for page in range(max_page + 1):
                 page_msgs = get_received(client, page)
                 if not page_msgs:
@@ -1561,9 +1563,8 @@ class LibrusApiClient:
                 found_known = False
                 for msg in page_msgs:
                     if known_hrefs and msg.href in known_hrefs:
-                        found_known = True
-                        break  # wiadomości po granicy są starsze — już w cache
-                    new_messages.append({
+                        found_known = True  # kolejne strony sa starsze — juz w cache
+                    messages.append({
                         "author": msg.author,
                         "title": msg.title,
                         "date": msg.date,
@@ -1573,7 +1574,7 @@ class LibrusApiClient:
                     })
                 if found_known:
                     break
-            return new_messages
+            return messages
 
         return await self._with_retry("messages", _work)
 
