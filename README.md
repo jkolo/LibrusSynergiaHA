@@ -32,6 +32,10 @@ Integracja tworzy następujące sensory:
 | `sensor.librus_<przedmiot>` | Oceny z danego przedmiotu (np. `sensor.librus_matematyka`) | lista ocen: "4, 3+, 5" |
 | `sensor.librus_srednia_<przedmiot>` | **Średnia** z danego przedmiotu (np. `sensor.librus_srednia_matematyka`) | float (wykres 📈) |
 
+**Średnie.** Sensory przedmiotów (`sensor.librus_<przedmiot>` i `sensor.librus_srednia_<przedmiot>`) mają atrybuty `average_percent` (średnia z ocen punktowych/procentowych, osobno od skali 1–6 — stan sensora to tylko skala 1–6) oraz `librus_average` (średnia policzona przez sam Librus dla bieżącego semestru; `null`, gdy szkoła jej nie pokazuje). `sensor.librus_srednia_ocen` ma `average_percent` dla wszystkich przedmiotów.
+
+**Limit atrybutów.** Recorder HA zapisuje atrybuty do 16 KB, więc długie listy (nieobecności, ogłoszenia, oceny przedmiotu, zadania domowe, tematy lekcji, wiadomości, uwagi, plan dnia) są przycinane do budżetu, najnowsze/najbliższe pozycje pierwsze. Przycięcie sygnalizuje flaga `*_truncated` (np. `absences_truncated`, `grade_details_truncated`, `homework_truncated`); liczniki liczą całość, a pełne dane są w kalendarzach.
+
 Sensory planu przeliczają się na granicach lekcji (bez zapytań do Librusa). Godziny z Librusa to czas polski; `starts_at`/`ends_at` są podawane w strefie HA. Atrybut `days_ahead` mówi, ile dni dzieli od dziś (0 = dziś) — „dziś” po ostatniej lekcji pokazuje już następny dzień z lekcjami, więc automatyzacje „tylko dziś” (np. w dni wolne) powinny sprawdzać `days_ahead == 0`. Minuty do rozpoczęcia lub do końca trwającej lekcji (nigdy ujemne):
 
 ```jinja
