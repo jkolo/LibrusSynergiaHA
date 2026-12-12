@@ -177,16 +177,16 @@ async def test_timetable_failed_week_filled_from_previous(hass, client):
     def _get_timetable(_client, monday_dt):
         if monday_dt.date() == next_monday:
             raise RuntimeError("503")
-        return [[_period(monday, "Swiezy")]]
+        return [[_period(monday, "Swiezy")]], False
 
-    with patch("custom_components.librus_apix.get_timetable", side_effect=_get_timetable):
+    with patch("custom_components.librus_apix._fetch_timetable_week", side_effect=_get_timetable):
         result = await client.async_get_timetable_events(weeks_ahead=2, previous=prev)
 
     assert [l["subject"] for l in result] == ["Swiezy", "Z cache"]
 
 
 async def test_timetable_all_weeks_failed_returns_none(hass, client):
-    with patch("custom_components.librus_apix.get_timetable", side_effect=RuntimeError("503")):
+    with patch("custom_components.librus_apix._fetch_timetable_week", side_effect=RuntimeError("503")):
         assert await client.async_get_timetable_events(
             weeks_ahead=2, previous=[{"date": "2099-01-01"}]
         ) is None

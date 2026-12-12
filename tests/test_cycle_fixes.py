@@ -55,12 +55,12 @@ async def test_client_reports_partial_schedule_and_timetable(hass) -> None:
     def _tt(_c, monday_dt):
         if monday_dt.date() != monday:
             raise RuntimeError("503")
-        return [[Period("m", "", monday.isoformat(), "8", "9", "x", {}, 1, None, None)]]
+        return [[Period("m", "", monday.isoformat(), "8", "9", "x", {}, 1, None, None)]], False
 
     with (
         patch.object(c, "_apply_headers"),
         patch("custom_components.librus_apix.time.sleep"),
-        patch("custom_components.librus_apix.get_timetable", side_effect=_tt),
+        patch("custom_components.librus_apix._fetch_timetable_week", side_effect=_tt),
     ):
         await c.async_get_timetable_events(weeks_ahead=2)
     assert c.take_partial() == {"timetable"}

@@ -35,6 +35,7 @@ from librus_apix.client import Client, Token, new_client
 from librus_apix.exceptions import (
     AuthorizationError,
     MaintananceError,
+    ParseError,
     TokenError,
     TokenKeyError,
 )
@@ -65,6 +66,7 @@ from .const import (
 from .coordinator import LibrusDataUpdateCoordinator
 from .grade_values import POINT_RANGE_RE, parse_grade_value
 from .humanize import build_headers, pick_user_agent
+from .timetable_parser import parse_week, week_param
 
 T = TypeVar("T")
 
@@ -93,6 +95,29 @@ def _parse_librus_date(text: str) -> _date | None:
         except ValueError:
             return None
     return None
+
+
+def _fetch_timetable_week(
+    client: Client, monday: _dt
+) -> tuple[list[list[Any]], bool]:
+    """Plan tygodnia: wlasny parser, a przy jego bledzie parsowania biblioteka.
+
+    Zapytanie jest poza `try`: bledy sieci (czesto podklasy `ValueError`) i
+    `TokenError` ida normalna sciezka. Zwraca `(tydzien, fallback_used)`;
+    wynik z biblioteki ma gorsza jakosc (sklejone przesuniecia), wiec cykl z
+    `fallback_used` nie wysyla zdarzen o planie.
+    """
+    response = client.post(
+        client.TIMETABLE_URL, data={"tydzien": week_param(monday)}
+    )
+    try:
+        return parse_week(response.text), False
+    except (ParseError, ValueError) as err:
+        _LOGGER.warning(
+            "Timetable parser failed for week of %s (%s) — using librus-apix",
+            monday.date(), err,
+        )
+    return get_timetable(client, monday), True
 
 
 _PL_ASCII = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
@@ -985,6 +1010,10 @@ class LibrusApiClient:
         self._login_skipped = False
         # Sekcje (np. "schedule"), ktorych ostatnie pobranie bylo czesciowe.
         self._partial: set[str] = set()
+        # Sekcje, ktorych ostatnie pobranie przeszlo przez parser z biblioteki
+        # (`fallback_used`): dane sa, ale zdarzen z tego cyklu nie wysylamy —
+        # sklejone wpisy wygladalyby jak nowe. Trafiaja tez do `_partial`.
+        self._fallback_used: set[str] = set()
         self._rng = rng or random.Random()
         # Konto bez modulu ocen (LukMaverick/LibrusSynergiaHA#10) — loguj raz.
         self._grades_module_missing = False
@@ -1756,6 +1785,7 @@ class LibrusApiClient:
 
         def _work(client: Client) -> list[dict[str, Any]]:
             self._partial.discard("timetable")
+            self._fallback_used.discard("timetable")
             lessons: list[dict[str, Any]] = []
             failed_weeks: list[_date] = []
             for week_offset in range(weeks_ahead):
@@ -1765,7 +1795,7 @@ class LibrusApiClient:
                 target_monday = monday + timedelta(weeks=week_offset)
                 monday_dt = _dt.combine(target_monday, _dt.min.time())
                 try:
-                    week = get_timetable(client, monday_dt)
+                    week, used_fallback = _fetch_timetable_week(client, monday_dt)
                 except TokenError:
                     raise
                 except Exception as ex:
@@ -1774,6 +1804,8 @@ class LibrusApiClient:
                     )
                     failed_weeks.append(target_monday)
                     continue
+                if used_fallback:
+                    self._fallback_used.add("timetable")
                 # week to List[List[Period]] - lista dni, kazdy dzien lista lekcji
                 for day_periods in week:
                     for period in day_periods:
@@ -1789,13 +1821,14 @@ class LibrusApiClient:
                                 "weekday": period.weekday or "",
                                 "lesson_number": period.number,
                                 "info": dict(period.info) if period.info else {},
+                                "struck": bool(getattr(period, "struck", False)),
                             })
                         except AttributeError:
                             continue
 
             if failed_weeks and len(failed_weeks) == weeks_ahead:
                 raise RuntimeError("timetable: every week failed")
-            if failed_weeks:
+            if failed_weeks or "timetable" in self._fallback_used:
                 self._partial.add("timetable")
             # Nieudany tydzien: lekcje z poprzedniej listy z tego tygodnia.
             for week_monday in failed_weeks:
