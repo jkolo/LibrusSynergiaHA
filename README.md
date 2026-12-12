@@ -25,9 +25,22 @@ Integracja tworzy następujące sensory:
 | `sensor.librus_wiadomosci` | Ostatnie 5 wiadomości z pełną treścią | liczba nieprzeczytanych |
 | `sensor.librus_terminarz` | Nadchodzące wpisy terminarza (sprawdziany, dni wolne, wycieczki…) z opisem i nauczycielem | liczba wpisów |
 | `sensor.librus_zadania_domowe` | Zadania domowe z terminem w najbliższych 30 dniach | liczba zadań |
+| `sensor.librus_plan_dzis` | Plan na dziś (do końca ostatniej lekcji, potem najbliższy dzień z lekcjami); atrybuty `date`, `lessons` (numer, godziny, przedmiot, sala, tag, temat) | liczba lekcji, które się odbywają |
+| `sensor.librus_plan_jutro` | Następny dzień z lekcjami po „dziś” (w piątek poniedziałek); te same atrybuty | liczba lekcji |
+| `sensor.librus_nastepna_lekcja` | Trwająca albo najbliższa lekcja (bez odwołanych i dni wolnych); atrybuty `starts_at`, `ends_at`, `in_progress`, `room`, `lesson_number`, `date`, `tag` | przedmiot |
 | `sensor.librus_uwagi` | Uwagi (pozytywne, negatywne, neutralne) z treścią, kategorią i nauczycielem; atrybuty `positive` / `negative` / `neutral`, `latest` | liczba uwag |
 | `sensor.librus_<przedmiot>` | Oceny z danego przedmiotu (np. `sensor.librus_matematyka`) | lista ocen: "4, 3+, 5" |
 | `sensor.librus_srednia_<przedmiot>` | **Średnia** z danego przedmiotu (np. `sensor.librus_srednia_matematyka`) | float (wykres 📈) |
+
+Sensory planu przeliczają się na granicach lekcji (bez zapytań do Librusa). Godziny z Librusa to czas polski; `starts_at`/`ends_at` są podawane w strefie HA. Atrybut `days_ahead` mówi, ile dni dzieli od dziś (0 = dziś) — „dziś” po ostatniej lekcji pokazuje już następny dzień z lekcjami, więc automatyzacje „tylko dziś” (np. w dni wolne) powinny sprawdzać `days_ahead == 0`. Minuty do rozpoczęcia lub do końca trwającej lekcji (nigdy ujemne):
+
+```jinja
+{% set s = states.sensor.librus_nastepna_lekcja %}
+{% if s and s.attributes.starts_at %}
+  {% set target = s.attributes.ends_at if s.attributes.in_progress else s.attributes.starts_at %}
+  {{ [((as_datetime(target) - now()).total_seconds() // 60) | int, 0] | max }} min
+{% endif %}
+```
 
 Sensory średnich mają `state_class: measurement` — HA automatycznie rysuje dla nich wykres historyczny po kliknięciu w encję.
 

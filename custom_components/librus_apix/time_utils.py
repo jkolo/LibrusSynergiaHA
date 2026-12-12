@@ -6,12 +6,24 @@ na hoscie w UTC dzien zmienialby sie o 1:00/2:00 zamiast o polnocy.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from homeassistant.util import dt as dt_util
 
 # Terminarz sieganie co najmniej tylu dni w przod (pelne miesiace).
 SCHEDULE_HORIZON_DAYS = 35
+
+
+# Godziny z Librusa to czas scienny w Polsce, niezaleznie od strefy HA.
+SCHOOL_TZ = ZoneInfo("Europe/Warsaw")
+
+
+def school_datetime(day: date, at: time) -> datetime:
+    """Data + godzina z Librusa (czas polski) jako datetime w strefie HA."""
+    return datetime.combine(day, at, tzinfo=SCHOOL_TZ).astimezone(
+        dt_util.DEFAULT_TIME_ZONE
+    )
 
 
 def today() -> date:

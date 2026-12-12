@@ -24,6 +24,7 @@ from homeassistant.util import dt as dt_util
 
 from .entity import LibrusBaseEntity
 from .lesson_tags import lesson_tag
+from .time_utils import school_datetime
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -150,12 +151,11 @@ def _schedule_event_to_calendar_event(event_dict: dict) -> CalendarEvent | None:
     # Prawdziwy koniec wpisu ("Czas: 08:55 - 10:35") z `hour_to`.
     if hour_to:
         end_time = _parse_hour_range(hour_to)[0] or end_time
-    tz = dt_util.DEFAULT_TIME_ZONE
 
     if start_time:
-        start_dt = datetime.combine(event_date, start_time, tzinfo=tz)
+        start_dt = school_datetime(event_date, start_time)
         end_dt = (
-            datetime.combine(event_date, end_time, tzinfo=tz)
+            school_datetime(event_date, end_time)
             if end_time
             else start_dt + timedelta(minutes=45)
         )
@@ -210,9 +210,8 @@ def _lesson_to_calendar_event(period: dict) -> CalendarEvent | None:
     except ValueError:
         return None
 
-    tz = dt_util.DEFAULT_TIME_ZONE
-    start_dt = datetime.combine(event_date, start_t, tzinfo=tz)
-    end_dt = datetime.combine(event_date, end_t, tzinfo=tz)
+    start_dt = school_datetime(event_date, start_t)
+    end_dt = school_datetime(event_date, end_t)
 
     subject = period.get("subject") or "(lekcja)"
     teacher_classroom = period.get("teacher_and_classroom") or ""

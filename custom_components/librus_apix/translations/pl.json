@@ -96,6 +96,15 @@
       "announcements": {
         "name": "Ogłoszenia"
       },
+      "plan_today": {
+        "name": "Plan dziś"
+      },
+      "plan_tomorrow": {
+        "name": "Plan jutro"
+      },
+      "next_lesson": {
+        "name": "Następna lekcja"
+      },
       "last_refresh": {
         "name": "Ostatnie odświeżenie"
       },
