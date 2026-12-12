@@ -36,15 +36,15 @@ async def test_client_reports_partial_schedule_and_timetable(hass) -> None:
     c._client, c._token = MagicMock(), "t"
     nxt = (date.today().replace(day=1) + timedelta(days=32)).replace(day=1)
 
-    def _sched(_c, month, year, _d):
+    def _sched(_c, month, year):
         if int(month) == nxt.month:
             raise RuntimeError("503")
-        return defaultdict(list)
+        return defaultdict(list), False
 
     with (
         patch.object(c, "_apply_headers"),
         patch("custom_components.librus_apix.time.sleep"),
-        patch("custom_components.librus_apix.get_schedule", side_effect=_sched),
+        patch("custom_components.librus_apix._fetch_schedule_month", side_effect=_sched),
     ):
         assert await c.async_get_schedule_events(months_ahead=2, only_exams=False) == []
     assert c.take_partial() == {"schedule"}
@@ -71,7 +71,7 @@ async def test_complete_fetch_is_not_partial(hass) -> None:
     c._client, c._token = MagicMock(), "t"
     with (
         patch.object(c, "_apply_headers"),
-        patch("custom_components.librus_apix.get_schedule", return_value=defaultdict(list)),
+        patch("custom_components.librus_apix._fetch_schedule_month", return_value=(defaultdict(list), False)),
     ):
         await c.async_get_schedule_events(months_ahead=1, only_exams=False)
     assert c.take_partial() == set()

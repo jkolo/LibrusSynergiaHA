@@ -112,12 +112,12 @@ async def test_schedule_failed_month_filled_from_previous(hass, client):
     schedule = defaultdict(list)
     schedule[today.day].append(event)
 
-    def _get_schedule(_client, month, year, _detail):
+    def _get_schedule(_client, month, year):
         if int(month) == nxt.month:
             raise RuntimeError("503")
-        return schedule
+        return schedule, False
 
-    with patch("custom_components.librus_apix.get_schedule", side_effect=_get_schedule):
+    with patch("custom_components.librus_apix._fetch_schedule_month", side_effect=_get_schedule):
         result = await client.async_get_schedule_events(
             months_ahead=2, only_exams=False, previous=[cached_next, cached_this_month_old]
         )
@@ -131,7 +131,7 @@ async def test_schedule_failed_month_filled_from_previous(hass, client):
 
 
 async def test_schedule_all_months_failed_returns_none(hass, client):
-    with patch("custom_components.librus_apix.get_schedule", side_effect=RuntimeError("503")):
+    with patch("custom_components.librus_apix._fetch_schedule_month", side_effect=RuntimeError("503")):
         assert await client.async_get_schedule_events(
             months_ahead=2, only_exams=False, previous=[{"date": "2099-01-01"}]
         ) is None
@@ -144,12 +144,12 @@ async def test_schedule_previous_respects_only_exams(hass, client):
         {"title": "O", "date": nxt.isoformat(), "is_exam": False, "days_until": 1},
     ]
 
-    def _get_schedule(_client, month, year, _detail):
+    def _get_schedule(_client, month, year):
         if int(month) == nxt.month:
             raise RuntimeError("503")
-        return defaultdict(list)
+        return defaultdict(list), False
 
-    with patch("custom_components.librus_apix.get_schedule", side_effect=_get_schedule):
+    with patch("custom_components.librus_apix._fetch_schedule_month", side_effect=_get_schedule):
         result = await client.async_get_schedule_events(
             months_ahead=2, only_exams=True, previous=prev
         )

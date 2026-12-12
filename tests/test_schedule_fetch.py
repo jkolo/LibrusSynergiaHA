@@ -49,7 +49,7 @@ async def _fetch(client, event: Event) -> list[dict]:
     schedule = defaultdict(list)
     schedule[date.today().day].append(event)
     with patch(
-        "custom_components.librus_apix.get_schedule", return_value=schedule
+        "custom_components.librus_apix._fetch_schedule_month", return_value=(schedule, False)
     ):
         return await client.async_get_schedule_events(
             months_ahead=1, only_exams=False

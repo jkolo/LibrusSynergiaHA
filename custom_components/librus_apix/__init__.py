@@ -66,6 +66,7 @@ from .const import (
 from .coordinator import LibrusDataUpdateCoordinator
 from .grade_values import POINT_RANGE_RE, parse_grade_value
 from .humanize import build_headers, pick_user_agent
+from .schedule_parser import clean_details, parse_month, substitution_subject
 from .timetable_parser import parse_week, week_param
 
 T = TypeVar("T")
@@ -95,6 +96,24 @@ def _parse_librus_date(text: str) -> _date | None:
         except ValueError:
             return None
     return None
+
+
+def _fetch_schedule_month(
+    client: Client, month: str, year: str
+) -> tuple[dict[int, list[Any]], bool]:
+    """Terminarz miesiaca: wlasny parser, a przy jego bledzie parsowania biblioteka.
+
+    Zasady jak w `_fetch_timetable_week`. Zwraca `(dzien -> wpisy, fallback_used)`.
+    """
+    response = client.post(client.SCHEDULE_URL, data={"rok": year, "miesiac": month})
+    try:
+        return parse_month(response.text), False
+    except (ParseError, ValueError) as err:
+        _LOGGER.warning(
+            "Schedule parser failed for %s/%s (%s) — using librus-apix",
+            month, year, err,
+        )
+    return get_schedule(client, month, year, False), True
 
 
 def _fetch_timetable_week(
@@ -1549,6 +1568,7 @@ class LibrusApiClient:
 
         def _work(client: Client) -> list[dict[str, Any]]:
             self._partial.discard("schedule")
+            self._fallback_used.discard("schedule")
             events_raw: list[tuple[int, int, int, Any]] = []
             failed_months: list[tuple[int, int]] = []
             for idx, (month, year) in enumerate(month_year_pairs):
@@ -1557,7 +1577,9 @@ class LibrusApiClient:
                     # — sync sleep is fine, we run inside run_in_executor.
                     time.sleep(self._rng.uniform(0.5, 3.0))
                 try:
-                    result = get_schedule(client, str(month), str(year), False)
+                    result, used_fallback = _fetch_schedule_month(
+                        client, str(month), str(year)
+                    )
                 except TokenError:
                     raise  # bubble up to _with_retry for re-auth
                 except Exception as ex:
@@ -1566,6 +1588,8 @@ class LibrusApiClient:
                     )
                     failed_months.append((month, year))
                     continue
+                if used_fallback:
+                    self._fallback_used.add("schedule")
                 # result: DefaultDict[int, List[Event]] — klucz = dzien miesiaca
                 for day_num, day_events in result.items():
                     for event in day_events:
@@ -1582,9 +1606,10 @@ class LibrusApiClient:
                     continue  # przeszle pomijamy
 
                 title = _fold_pl(event.title)
-                subject = event.subject or ""
-                # event.data to dict - moze zawierac szczegoly (Kategoria, Typ)
-                data_dict = event.data if isinstance(event.data, dict) else {}
+                # Zastepstwo: przedmiot z konca tytulu (takze po sciezce awaryjnej).
+                subject = substitution_subject(event.subject, event.title)
+                # Szczegoly tooltipu bez "unknown", z wieloliniowym Opis.
+                data_dict = clean_details(event.data)
                 category_str = _fold_pl(str(data_dict.get("Kategoria", "")))
                 type_str = _fold_pl(str(data_dict.get("Typ", "")))
                 haystack = f"{title} {category_str} {type_str}"
@@ -1644,6 +1669,8 @@ class LibrusApiClient:
                     "category": data_dict.get("Kategoria") or data_dict.get("Typ") or "",
                     "date": event_date.isoformat(),
                     "hour": event.hour or "",
+                    "hour_to": getattr(event, "hour_to", "") or "",
+                    "link": getattr(event, "link", "") or "",
                     "day_label": event.day or "",
                     "weekday": _WEEKDAYS_PL[event_date.weekday()],
                     "description": details.get("Opis", ""),
@@ -1659,7 +1686,7 @@ class LibrusApiClient:
 
             if failed_months and len(failed_months) == len(month_year_pairs):
                 raise RuntimeError("schedule: every month failed")
-            if failed_months:
+            if failed_months or "schedule" in self._fallback_used:
                 self._partial.add("schedule")
             # Nieudany miesiac: wpisy z poprzedniej listy z tego miesiaca.
             for month, year in failed_months:
