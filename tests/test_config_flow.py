@@ -5,6 +5,8 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import requests
+from librus_apix.exceptions import AuthorizationError, MaintananceError, TokenKeyError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant import config_entries
@@ -459,3 +461,59 @@ async def test_per_subject_sensor_enabled_by_default(
     assert matematyka is not None
     # `disabled_by` is None gdy entity registry treats it as enabled.
     assert matematyka.disabled_by is None
+
+
+# ---------------------------------------------------------------------------
+# invalid_auth vs cannot_connect
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error", [AuthorizationError("bad"), TokenKeyError("bad")]
+)
+async def test_validate_input_rejected_credentials_is_invalid_auth(hass, error):
+    from custom_components.librus_apix.config_flow import InvalidAuth, validate_input
+
+    with patch("librus_apix.client.Client.get_token", side_effect=error):
+        with pytest.raises(InvalidAuth):
+            await validate_input(hass, {CONF_USERNAME: "u", CONF_PASSWORD: "p"})
+
+
+@pytest.mark.parametrize(
+    "error", [requests.ConnectionError("down"), ValueError("html"), MaintananceError("m")]
+)
+async def test_validate_input_network_error_is_cannot_connect(hass, error):
+    from custom_components.librus_apix.config_flow import InvalidAuth, validate_input
+
+    with patch("librus_apix.client.Client.get_token", side_effect=error):
+        with pytest.raises(ValueError) as exc:
+            await validate_input(hass, {CONF_USERNAME: "u", CONF_PASSWORD: "p"})
+    assert not isinstance(exc.value, InvalidAuth)
+
+
+async def test_user_step_shows_invalid_auth(hass):
+    from custom_components.librus_apix.config_flow import InvalidAuth
+
+    with patch(
+        "custom_components.librus_apix.config_flow.validate_input",
+        new=AsyncMock(side_effect=InvalidAuth("bad")),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}
+        )
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_USERNAME: "u", CONF_PASSWORD: "wrong"},
+        )
+
+    assert result2["type"] == FlowResultType.FORM
+    assert result2["errors"] == {"base": "invalid_auth"}
+
+
+def test_invalid_auth_translations_exist():
+    import json
+    from pathlib import Path
+
+    base = Path("custom_components/librus_apix")
+    for name in ("strings.json", "translations/pl.json"):
+        errors = json.loads((base / name).read_text())["config"]["error"]
+        assert errors["invalid_auth"]

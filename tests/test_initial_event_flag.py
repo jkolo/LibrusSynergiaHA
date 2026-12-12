@@ -47,10 +47,10 @@ def coord_client(mock_student_info):
     return client
 
 
-async def test_first_run_fires_bus_event_with_initial_true(
+async def test_first_run_fires_no_bus_event(
     hass: HomeAssistant, coord_client
 ):
-    """First refresh fires EVENT_NOWA_WIADOMOSC with initial=True for every message."""
+    """Pierwsze pobranie wiadomosci tylko je zapamietuje — bez zdarzen na bus."""
     coordinator = LibrusDataUpdateCoordinator(hass, coord_client)
 
     received = []
@@ -59,10 +59,7 @@ async def test_first_run_fires_bus_event_with_initial_true(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
-    assert len(received) == 1
-    assert received[0]["initial"] is True
-    assert received[0]["href"] == "111"
-    assert received[0]["sender"] == "Wychowawca"
+    assert received == []
 
 
 async def test_first_run_does_not_add_to_pending_events(

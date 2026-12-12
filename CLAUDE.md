@@ -87,13 +87,28 @@ Atrybuty sensorów muszą zmieścić się w **16 KB** (limit recordera) — list
 
 ### Bibliotekę `librus-apix` wołaj przez executor
 
-Biblioteka `librus-apix` jest **synchroniczna**. Każde wywołanie owija `loop.run_in_executor(None, fn, …)`. Stan klienta (`self._client`, `self._token`) jest chroniony `asyncio.Lock` i resetowany przez `_reset_auth()` na każdym błędzie. Każda metoda fetchująca ma pętlę `for attempt in range(2)` z obsługą `TokenError` (re-auth + retry).
+Biblioteka `librus-apix` jest **synchroniczna**. Każde wywołanie owija `loop.run_in_executor(None, fn, …)` i przechodzi przez `LibrusApiClient._with_retry`. Stan klienta (`self._client`, `self._token`) jest chroniony `asyncio.Lock`; `_reset_auth()` zamyka pule połączeń i zeruje klienta.
 
-### Resilience: maintenance Librusa
+- **Timeout i keep-alive**: `isolated_client()` opakowuje `client._session.request` (timeout `(10, 30)`, gdy brak własnego) i zamienia `_session.close` w no-op — biblioteka owija każde zapytanie w `with self._session`, co inaczej zamykałoby pulę po każdym GET. Prawdziwe zamknięcie to `close_client(client)`: w `_reset_auth()`, na końcu każdego `_async_update_data` (`finally` → `LibrusApiClient.close_connections()`), w `async_unload_entry` i w `config_flow.validate_input`. Nowy kod zawsze bierze klienta z `isolated_client()`.
+- **`_with_retry` nie resetuje logowania przy każdym wyjątku.** `TokenError` na kliencie sprzed tego wywołania → `_reset_auth()`, logowanie, jedna ponowna próba. `TokenError` na kliencie, który *to wywołanie* właśnie zalogowało → sonda `_token_still_valid`: martwa sesja → `LibrusAuthError` (reauth), działająca → moduł niedostępny (patrz niżej). Każdy inny wyjątek (`ParseError`, timeout…) → `None` bez resetu i bez ponowienia (warning jedną linią, traceback na debug). Fetcher gateway API musi zamieniać `AuthorizationError` z `refresh_oauth()` i HTTP 401 na `TokenError` (`_refresh_oauth`, `_gateway_get`), a zły kształt odpowiedzi zwracać `None` bez wyjątku.
+
+### Resilience: maintenance Librusa i błędy logowania
 
 Librus ma okresowe przerwy (zwykle raz dziennie). Wzorzec:
-- `async_setup_entry` rzuca `ConfigEntryNotReady` jeśli pierwsze logowanie się nie uda — HA retryuje setup z exponential backoff.
-- W `_async_update_data`: jeśli pobranie ocen zwróci `None`, **zachowaj poprzednie dane z cache** (`self.data`) zamiast fail-out. Dotyczy też wiadomości/zapowiedzi/terminarza/planu lekcji. To zapobiega znikaniu encji z dashboardu podczas maintenance'u.
+- `async_setup_entry` rzuca `ConfigEntryNotReady` jeśli pierwsze logowanie się nie uda (przerwa, błąd chwilowy) — HA retryuje setup z exponential backoff. Stan logowania (`AuthState`: licznik odrzuceń, backoff, blokady modułów) żyje w `hass.data[DOMAIN][entry_id]`, więc przeżywa ponowne tworzenie klienta przy retry setupu: pierwsze odrzucenie hasła → `ConfigEntryNotReady` (+ backoff 5 min), drugie z rzędu → `ConfigEntryAuthFailed` (reauth). Po pierwszym odrzuceniu kolejny refresh jest planowany na koniec backoffu (`credential_retry_delay`), nie za pełny interwał. Config flow rozróżnia `invalid_auth` (`AuthorizationError`/`TokenKeyError`) od `cannot_connect`.
+- **Tabela logowania** (`async_authenticate` rzuca wyjątki, nie zwraca `False`):
+
+  | Sytuacja | Wyjątek / skutek |
+  |---|---|
+  | `MaintananceError` | `LibrusMaintenanceError` → `None`, nie liczone |
+  | `requests.RequestException`, `ValueError`, `KeyError`, `IndexError` i inne | `LibrusTransientError` → `None`, nie liczone; krótka blokada logowania 120 s (żeby reszta cyklu nie logowała się od nowa; dotyczy też przerwy serwisowej) |
+  | logowanie zablokowane backoffem | `LibrusTransientError` |
+  | `AuthorizationError` / `TokenKeyError` | licznik porażek, backoff `_auth_blocked_until` 5 min ×2 do 2 h; pierwsze odrzucenie → `LibrusTransientError`, drugie z rzędu → `LibrusAuthError` |
+
+  Udane logowanie zeruje licznik i backoff.
+- **Walidacja sesji**: cykl zaczyna się od `student_info`, reszta fetcherów idzie w losowej kolejności.
+- **Moduł bez dostępu**: „Brak dostępu” zaraz po świeżym logowaniu, przy działającej sesji (sonda OK) blokuje etykietę w `_with_retry` (`self._no_access`): 1 h za pierwszym razem, 24 h przy powtórce, info w logu raz. Sonda sesji jest trójstanowa (`_token_still_valid`: True / False / None) — niejednoznaczna (timeout) oznacza `None` bez blokady i bez reauth. Bez blokady: usługi na żądanie (`message_content`, `attachment`), `student information` i `grades` (oceny same zwracają `[]`).
+- W `_async_update_data`: pobranie ocen `None` → poprzednie dane z cache (`self.data`). Gdy oceny są, każda sekcja z `None` zostaje przy poprzednich danych (`_keep(new, key)`: `schedule`, `timetable`, `attendance`, `announcements`, `upcoming_exams`, `homework`, `notes`, `lesson_topics`); `[]` jest poprawnym wynikiem. Fetchery terminarza i planu dostają poprzednią listę (`previous=`) i dla nieudanego miesiąca/tygodnia wstawiają z niej wpisy z tego zakresu; `None` zwracają dopiero, gdy nie udał się żaden. Częściowe pobranie jest raportowane (`take_partial()`) i takiej dziedziny nie seedujemy ani nie emitujemy w tym cyklu. Cykle, w których fetchery pominięto przez logowanie/przerwę (`take_login_skipped()`), nie liczą się do repair issue „biblioteka przestarzała”. To zapobiega znikaniu encji z dashboardu podczas maintenance'u.
 
 ### Logika semestru
 
@@ -109,9 +124,11 @@ Librus ma okresowe przerwy (zwykle raz dziennie). Wzorzec:
 
 ### Eventy do automatyzacji
 
-Od v3.0 zdarzenia to **encje `event.*`** (`event.py`), nie `hass.bus`. Koordynator w `_enqueue_events` odkłada payload do `_pending_events[<klucz>]`, a encja zdarzenia zdejmuje go przez `consume_pending_event()`. Klucze: `new_message`, `new_grade`, `new_exam`, `new_announcement`, `new_absence`, `new_homework`, `new_schedule_event`, `new_note`, `new_behavior_entry`. Wyjątek: `librus_apix_nowa_wiadomosc` nadal leci też na bus (flaga `initial`).
+Od v3.0 zdarzenia to **encje `event.*`** (`event.py`), nie `hass.bus`. Koordynator w `_enqueue_events` odkłada payload do `_pending_events[<klucz>]`, a encja zdarzenia zdejmuje go przez `consume_pending_event()`. Klucze: `new_message`, `new_grade`, `new_exam`, `new_announcement`, `new_absence`, `new_homework`, `new_schedule_event`, `new_note`, `new_behavior_entry`. Wyjątek: `librus_apix_nowa_wiadomosc` nadal leci też na bus (z `initial: false`; pierwsze pobranie wiadomości tylko je zapamiętuje, bez zdarzeń).
 
-**Pierwsze pobranie tylko zapamiętuje stan** w zbiorach `_seen_*` (LRU, `_seed_seen_sets_from_data`, flaga `_first_run`). Bez tego po (re)starcie wystrzeliłyby duplikaty dla wszystkich istniejących elementów. Nowa domena zdarzeń = nowy `_seen_*` + seed + pętla w `_enqueue_events`.
+**Pierwsze udane pobranie dziedziny tylko zapamiętuje stan** w zbiorach `_seen_*` (LRU). Stan „dziedzina zapamiętana” to `coordinator._seeded` (zbiór kluczy z `SEED_DOMAINS`), **zapisywany w cache** (`_seeded` obok `_saved_at`), więc przeżywa restart. `_async_update_data` przekazuje do `_enqueue_events(data, fetched_ok)` dziedziny z udanym pobraniem (`None` ≠ udane; pochodne: `upcoming_exams`←`schedule`, `behavior`←oceny): dziedzina spoza `_seeded` jest tylko seedowana i dopisywana do `_seeded`, dziedzina spoza `fetched_ok` pomijana. `_first_run` służy już tylko do pominięcia jittera. Nowa domena zdarzeń = nowy `_seen_*` + wpis w `SEED_DOMAINS` + `_seed_domain` + `_emit_<domena>`.
+
+**Wersja schematu kluczy `SEEN_SCHEMA`** (`const.py`) — cache zapisuje ją razem z `_integration_version`. Gdy zmieniasz kształt kluczy `_seen_*`, podbij `SEEN_SCHEMA` (NIE `STORAGE_VERSION` w `_data_store.py` — to format pliku, jego zmiana kasuje cache): dane z cache zostają (szybki start), ale `_seeded` jest zerowane i każda dziedzina zostanie od nowa tylko zapamiętana. Inna `_integration_version` w cache planuje odświeżenie za 60 s. Encje muszą tolerować brak nowych pól w danych ze starego cache (`.get`).
 
 ### Frekwencja
 

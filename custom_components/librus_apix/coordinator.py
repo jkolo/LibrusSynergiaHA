@@ -109,11 +109,29 @@ EVENT_KEYS = (
 )
 
 
+# Dziedziny zdarzen (klucze `coordinator.data`), kazda z wlasnym seen-setem
+# i wlasnym stanem "zapamietana" w `_seeded`.
+SEED_DOMAINS = (
+    "messages", "grades", "upcoming_exams", "schedule", "announcements",
+    "attendance", "homework", "notes", "behavior",
+)
+
+
 def _homework_key(hw: dict) -> tuple:
     """Identity of a homework item for new-item detection."""
     return (
         hw.get("subject", ""), hw.get("due_date_raw", ""),
         hw.get("category", ""), hw.get("lesson", ""),
+    )
+
+
+def _absence_key(att: dict) -> tuple:
+    """Identity of an absence/lateness entry."""
+    return (
+        att.get("date", ""),
+        att.get("subject", ""),
+        att.get("period"),
+        att.get("symbol", ""),
     )
 
 
@@ -233,6 +251,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._seen_schedule_keys: OrderedDict[tuple, None] = OrderedDict()
         self._seen_note_ids: OrderedDict[Any, None] = OrderedDict()
         self._seen_behavior_keys: OrderedDict[tuple, None] = OrderedDict()
+        # Dziedziny juz raz poprawnie pobrane i zapamietane (trwale w cache);
+        # dopiero potem emituja zdarzenia. `_first_run` tylko pomija jitter.
+        self._seeded: set[str] = set()
         self._first_run: bool = True
         # Tracks consecutive ticks where every endpoint returned None — used
         # to escalate to a repair issue suggesting a librus-apix upgrade
@@ -292,50 +313,54 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _clear_issue(self, kind: str) -> None:
         ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(kind))
 
-    def _seed_seen_sets_from_data(self, data: dict[str, Any]) -> None:
-        """Seed seen-sets from coordinator data bez emitowania bus events.
-
-        Wywoływana przy _first_run (przed bus events) i przy cache-first startup
-        z __init__.py, by kolejny refresh poprawnie wykrył tylko nowe elementy.
-        """
-        for msg in data.get("messages", []) or []:
-            href = msg.get("href", "")
-            _add_lru(self._seen_message_hrefs, href)
-        for grade in data.get("grades", []) or []:
-            _add_lru(
-                self._seen_grade_ids,
-                (grade["subject"], grade["date"], grade["grade"]),
-            )
-        for exam in data.get("upcoming_exams", []) or []:
-            _add_lru(
-                self._seen_exam_ids,
-                (exam["date"], exam["subject"], exam["title"]),
-            )
-        for ann in data.get("announcements", []) or []:
-            _add_lru(
-                self._seen_announcement_keys,
-                (ann.get("date", ""), ann.get("title", "")),
-            )
-        for att in data.get("attendance", []) or []:
-            if att.get("is_absence") or att.get("is_late"):
+    def _seed_domain(self, domain: str, data: dict[str, Any]) -> None:
+        """Zapamietaj elementy dziedziny `domain` z `data` bez emitowania zdarzen."""
+        if domain == "messages":
+            for msg in data.get("messages", []) or []:
+                _add_lru(self._seen_message_hrefs, msg.get("href", ""))
+        elif domain == "grades":
+            for grade in data.get("grades", []) or []:
                 _add_lru(
-                    self._seen_absence_keys,
-                    (
-                        att.get("date", ""),
-                        att.get("subject", ""),
-                        att.get("period"),
-                        att.get("symbol", ""),
-                    ),
+                    self._seen_grade_ids,
+                    (grade["subject"], grade["date"], grade["grade"]),
                 )
+        elif domain == "upcoming_exams":
+            for exam in data.get("upcoming_exams", []) or []:
+                _add_lru(
+                    self._seen_exam_ids,
+                    (exam["date"], exam["subject"], exam["title"]),
+                )
+        elif domain == "announcements":
+            for ann in data.get("announcements", []) or []:
+                _add_lru(
+                    self._seen_announcement_keys,
+                    (ann.get("date", ""), ann.get("title", "")),
+                )
+        elif domain == "attendance":
+            for att in data.get("attendance", []) or []:
+                if att.get("is_absence") or att.get("is_late"):
+                    _add_lru(self._seen_absence_keys, _absence_key(att))
+        elif domain == "homework":
+            for hw in data.get("homework", []) or []:
+                _add_lru(self._seen_homework_keys, _homework_key(hw))
+        elif domain == "schedule":
+            for ev in data.get("schedule", []) or []:
+                _add_lru(self._seen_schedule_keys, _schedule_key(ev))
+        elif domain == "notes":
+            for note in data.get("notes", []) or []:
+                _add_lru(self._seen_note_ids, note.get("id"))
+        elif domain == "behavior":
+            for key in _behavior_keys(data.get("behavior")):
+                _add_lru(self._seen_behavior_keys, key)
 
-        for hw in data.get("homework", []) or []:
-            _add_lru(self._seen_homework_keys, _homework_key(hw))
-        for ev in data.get("schedule", []) or []:
-            _add_lru(self._seen_schedule_keys, _schedule_key(ev))
-        for note in data.get("notes", []) or []:
-            _add_lru(self._seen_note_ids, note.get("id"))
-        for key in _behavior_keys(data.get("behavior")):
-            _add_lru(self._seen_behavior_keys, key)
+    def _seed_seen_sets_from_data(self, data: dict[str, Any]) -> None:
+        """Seed seen-sets z danych (np. cache po starcie) bez zdarzen.
+
+        Nie zmienia `_seeded` — to jest osobny, trwaly stan "dziedzina byla
+        juz raz poprawnie pobrana", wczytywany razem z cache.
+        """
+        for domain in SEED_DOMAINS:
+            self._seed_domain(domain, data)
 
     # ---------- Options helpers (PR 6) ----------
 
@@ -407,6 +432,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             off_school_multiplier=multiplier,
             now=now,
         )
+        # Po pierwszym odrzuceniu hasla nastepna proba w oknie backoffu, nie
+        # za pelny interwal — prawdziwie zmienione haslo nie czeka godzinami.
+        retry = self.client.credential_retry_delay()
+        if isinstance(retry, (int, float)) and not isinstance(retry, bool):
+            delay = float(retry)
         _LOGGER.debug(
             "Next Librus refresh in %.1f s (humanize=%s, school_day=%s)",
             delay, humanize, school_day_now,
@@ -435,20 +465,27 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Called by HA on the first refresh. If Librus is in maintenance,
         ConfigEntryNotReady triggers HA's exponential-backoff retry.
         """
-        from . import LibrusMaintenanceError
+        from . import LibrusAuthError, LibrusMaintenanceError, LibrusTransientError
 
         try:
-            auth_ok = await self.client.async_authenticate()
+            await self.client.async_authenticate()
         except LibrusMaintenanceError as err:
             raise ConfigEntryNotReady(
                 f"Librus is in maintenance mode for {self.client.username}. "
                 "HA will retry automatically."
             ) from err
-        if not auth_ok:
+        except LibrusTransientError as err:
+            # Setup bez cache: nie mamy z czego pokazac danych, wiec ponawiamy.
             raise ConfigEntryNotReady(
                 f"Failed to log in to Librus for {self.client.username} "
-                "(possible Librus maintenance). HA will retry automatically."
-            )
+                f"({err}). HA will retry automatically."
+            ) from err
+        except LibrusAuthError as err:
+            self._create_issue_auth_failed()
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN,
+                translation_key="auth_failed",
+            ) from err
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch fresh data from the Librus API."""
@@ -472,10 +509,13 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Fetch the full schedule once: sensor.zapowiedzi uses only
                 # exam events, calendar.terminarz uses everything.
                 "schedule": lambda: self.client.async_get_schedule_events(
-                    months_ahead=2, only_exams=False
+                    months_ahead=2,
+                    only_exams=False,
+                    previous=(self.data or {}).get("schedule"),
                 ),
                 "timetable": lambda: self.client.async_get_timetable_events(
-                    weeks_ahead=4
+                    weeks_ahead=4,
+                    previous=(self.data or {}).get("timetable"),
                 ),
                 "attendance": self.client.async_get_attendance,
                 "announcements": self.client.async_get_announcements,
@@ -485,10 +525,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "lesson_topics": self.client.async_get_completed_lessons,
             }
             humanize = self._opt_humanize()
-            order = (
-                random_endpoint_order(self._rng, list(fetchers))
-                if humanize
-                else list(fetchers)
+            # Cykl zaczyna sie od informacji o uczniu (jak wejscie na strone po
+            # zalogowaniu) — to tez walidacja sesji; reszta w losowej kolejnosci.
+            rest = [name for name in fetchers if name != "student_info"]
+            order = ["student_info"] + (
+                random_endpoint_order(self._rng, rest) if humanize else rest
             )
             _LOGGER.debug(
                 "Refresh fetch order (humanize=%s): %s", humanize, order
@@ -568,14 +609,44 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     attendance, announcements, homework, notes, stats, topics,
                 )
             )
+            # Cykl, w ktorym fetchery pominieto przez logowanie/przerwe, nie mowi
+            # nic o parserze — nie liczymy go (ani nie zerujemy licznika).
+            login_skipped = self.client.take_login_skipped() is True
             if all_none:
-                self._consecutive_total_failures += 1
-                if self._consecutive_total_failures >= _LIB_OUTDATED_THRESHOLD:
-                    self._create_issue_lib_outdated()
+                if not login_skipped:
+                    self._consecutive_total_failures += 1
+                    if self._consecutive_total_failures >= _LIB_OUTDATED_THRESHOLD:
+                        self._create_issue_lib_outdated()
             else:
                 if self._consecutive_total_failures > 0:
                     self._clear_issue(ISSUE_LIB_OUTDATED)
                 self._consecutive_total_failures = 0
+
+            # Dziedziny z udanym pobraniem (None = awaria, dane z cache). Pierwsze
+            # udane pobranie dziedziny tylko ja zapamietuje (patrz _enqueue_events).
+            # Czesciowe pobranie (brak miesiaca/tygodnia) nie liczy sie jako
+            # udane w tym cyklu — nie wolno seedowac z niepelnych danych.
+            partial = self.client.take_partial()
+            partial = partial if isinstance(partial, (set, frozenset)) else set()
+            fetched_ok = {
+                domain for domain, ok in (
+                    ("messages", messages is not None),
+                    ("grades", grades is not None),
+                    (
+                        "upcoming_exams",
+                        schedule_all is not None and "schedule" not in partial,
+                    ),
+                    (
+                        "schedule",
+                        schedule_all is not None and "schedule" not in partial,
+                    ),
+                    ("announcements", announcements is not None),
+                    ("attendance", attendance is not None),
+                    ("homework", homework is not None),
+                    ("notes", notes is not None),
+                    ("behavior", behavior is not None and grades is not None),
+                ) if ok
+            }
 
             if grades is None:
                 # Fall back to cached grades if available; refresh other slots
@@ -588,7 +659,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.warning(
                     "Failed to fetch grades — using cached values"
                 )
-                return {
+                result = {
                     "student_info": student_info or prev.get("student_info"),
                     "grades": prev.get("grades", []),
                     "grades_by_subject": prev.get("grades_by_subject", {}),
@@ -633,6 +704,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "lesson_topics": topics_list,
                     "current_semester": current_semester,
                 }
+                # Reszta sekcji dziala normalnie: zdarzenia (poza ocenami i
+                # zachowaniem), cache i koniec "first run".
+                self._finish_cycle(
+                    result, fetched_ok - {"grades", "behavior"}, full=False
+                )
+                return result
 
             # Group grades by subject and tag fresh ones. Wszystkie nowe
             # pola (value/weight/description/title/counts) propagowane są
@@ -664,6 +741,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 for subject, subject_grades in grades_by_subject.items()
             }
 
+            # Nieudane pobranie sekcji (None) zostawia jej poprzednie dane;
+            # [] to poprawny wynik i je nadpisuje.
+            def _keep(new: Any, key: str) -> Any:
+                return new if new is not None else prev_data.get(key, [])
+
             # Delta fetch: messages contains only NEW entries. Merge with
             # previously cached ones (deduplicated by href) so the full inbox
             # history is preserved across syncs.
@@ -673,20 +755,23 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             old_msgs = [m for m in prev_messages if m.get("href") not in new_hrefs]
             merged_messages = new_msgs + old_msgs
             annotated_messages = self._annotate_messages(merged_messages)
-            exams_list = upcoming_exams if upcoming_exams is not None else []
-
-            attendance_list = attendance if attendance is not None else []
-            announcements_list = announcements if announcements is not None else []
+            exams_list = _keep(upcoming_exams, "upcoming_exams")
+            schedule_list = _keep(schedule_all, "schedule")
+            attendance_list = _keep(attendance, "attendance")
+            announcements_list = _keep(announcements, "announcements")
 
             result = {
-                "student_info": student_info,
+                "student_info": (
+                    student_info if student_info is not None
+                    else prev_data.get("student_info")
+                ),
                 "grades": grades,
                 "grades_by_subject": grades_by_subject,
                 "messages": annotated_messages,
                 "upcoming_exams": exams_list,
-                "schedule": schedule_all if schedule_all is not None else [],
+                "schedule": schedule_list,
                 "timetable": _attach_topics(
-                    timetable if timetable is not None else [], topics_list
+                    _keep(timetable, "timetable"), topics_list
                 ),
                 "attendance": attendance_list,
                 "attendance_frequency": attendance_frequency,
@@ -699,43 +784,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "current_semester": current_semester,
             }
 
-            # First refresh: seed seen-sets and fire bus events with initial=True
-            # (IMAP-style — lets automations distinguish startup flood from
-            # genuinely new messages). Do NOT enqueue to _pending_events.
-            if self._first_run:
-                self._first_run = False
-                self._seed_seen_sets_from_data(result)
-                for msg in annotated_messages:
-                    if href := msg.get("href", ""):
-                        self.hass.bus.async_fire(EVENT_NOWA_WIADOMOSC, {
-                            "sender": msg.get("author", ""),
-                            "title": msg.get("title", ""),
-                            "date": msg.get("date", ""),
-                            "href": href,
-                            "has_attachment": msg.get("has_attachment", False),
-                            "initial": True,
-                        })
-            else:
-                self._enqueue_events(
-                    annotated_messages, grades, exams_list,
-                    announcements_list, attendance_list,
-                    homework_list, result["schedule"], notes_list,
-                    behavior_data,
-                )
-
-            if self.read_messages_store is not None:
-                active_hrefs = {m.get("href") for m in annotated_messages if m.get("href")}
-                self.hass.async_create_task(
-                    self.read_messages_store.async_purge_stale(active_hrefs)
-                )
-
-            # Successful refresh: clear the auth repair issue if present.
-            self._clear_issue(ISSUE_AUTH_FAILED)
-            self._last_full_refresh = dt_util.utcnow()
-            if self.data_store is not None:
-                self.hass.async_create_task(
-                    self.data_store.async_save(result, self._last_full_refresh)
-                )
+            self._finish_cycle(result, fetched_ok, full=True)
             return result
 
         except LibrusMaintenanceError:
@@ -758,6 +807,35 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
         except Exception as err:
             raise UpdateFailed(f"Librus API error: {err}") from err
+        finally:
+            # Pule polaczen zyja tylko w obrebie cyklu — po 2 h przerwy
+            # i tak bylyby martwe.
+            self.client.close_connections()
+
+    def _finish_cycle(
+        self, result: dict[str, Any], fetched_ok: set[str], *, full: bool
+    ) -> None:
+        """Wspolny koniec udanego cyklu: zdarzenia, cache, issue, first_run."""
+        self._enqueue_events(result, fetched_ok)
+        self._first_run = False
+
+        if self.read_messages_store is not None:
+            active_hrefs = {
+                m.get("href") for m in result.get("messages", []) if m.get("href")
+            }
+            self.hass.async_create_task(
+                self.read_messages_store.async_purge_stale(active_hrefs)
+            )
+
+        # Successful refresh: clear the auth repair issue if present.
+        self._clear_issue(ISSUE_AUTH_FAILED)
+        saved_at = dt_util.utcnow()
+        if full:
+            self._last_full_refresh = saved_at
+        if self.data_store is not None:
+            self.hass.async_create_task(
+                self.data_store.async_save(result, saved_at, seeded=self._seeded)
+            )
 
     def consume_pending_event(self, key: str) -> dict[str, Any] | None:
         """Pop and return the latest payload for `key` (or None).
@@ -769,25 +847,27 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         return self._pending_events.pop(key, None)
 
-    def _enqueue_events(
-        self,
-        messages: list[dict],
-        grades: list[dict],
-        upcoming_exams: list[dict],
-        announcements: list[dict],
-        attendance: list[dict],
-        homework: list[dict],
-        schedule: list[dict],
-        notes: list[dict] | None = None,
-        behavior: dict | None = None,
-    ) -> None:
+    def _enqueue_events(self, data: dict[str, Any], fetched_ok: set[str]) -> None:
         """Buffer payloads for newly observed items so event entities emit them.
 
-        Mark-and-skip via per-domain LRU `_seen_*` sets — same logic as
-        legacy `_fire_events`, but writes to `_pending_events` instead of
-        `hass.bus`. Event entities pop the payload in their listener.
+        Mark-and-skip via per-domain LRU `_seen_*` sets. Dziedzina emituje
+        zdarzenia dopiero po tym, jak raz zostala poprawnie pobrana i
+        zapamietana (`_seeded`, trwale w cache) — pierwsze udane pobranie
+        dziedziny (takze po nieudanym pierwszym cyklu, po restarcie albo po
+        zmianie schematu kluczy) tylko seeduje. Dziedziny spoza `fetched_ok`
+        (pobranie nieudane, dane z cache) sa pomijane.
         """
-        for msg in messages:
+        for domain in SEED_DOMAINS:
+            if domain not in fetched_ok:
+                continue
+            if domain not in self._seeded:
+                self._seed_domain(domain, data)
+                self._seeded.add(domain)
+                continue
+            getattr(self, f"_emit_{domain}")(data.get(domain))
+
+    def _emit_messages(self, messages: list[dict] | None) -> None:
+        for msg in messages or []:
             href = msg.get("href", "")
             if href and href not in self._seen_message_hrefs:
                 _add_lru(self._seen_message_hrefs, href)
@@ -819,7 +899,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         notification_id=notification_id,
                     )
 
-        for grade in grades:
+    def _emit_grades(self, grades: list[dict] | None) -> None:
+        for grade in grades or []:
             grade_id = (grade["subject"], grade["date"], grade["grade"])
             if grade_id not in self._seen_grade_ids:
                 _add_lru(self._seen_grade_ids, grade_id)
@@ -835,7 +916,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "teacher": grade["teacher"],
                 }
 
-        for exam in upcoming_exams:
+    def _emit_upcoming_exams(self, upcoming_exams: list[dict] | None) -> None:
+        for exam in upcoming_exams or []:
             exam_id = (exam["date"], exam["subject"], exam["title"])
             if exam_id not in self._seen_exam_ids:
                 _add_lru(self._seen_exam_ids, exam_id)
@@ -852,7 +934,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "days_until": exam.get("days_until", 0),
                 }
 
-        for ann in announcements:
+    def _emit_announcements(self, announcements: list[dict] | None) -> None:
+        for ann in announcements or []:
             ann_key = (ann.get("date", ""), ann.get("title", ""))
             if ann_key not in self._seen_announcement_keys:
                 _add_lru(self._seen_announcement_keys, ann_key)
@@ -864,15 +947,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "description": ann.get("description", ""),
                 }
 
-        for att in attendance:
+    def _emit_attendance(self, attendance: list[dict] | None) -> None:
+        for att in attendance or []:
             if not (att.get("is_absence") or att.get("is_late")):
                 continue
-            abs_key = (
-                att.get("date", ""),
-                att.get("subject", ""),
-                att.get("period"),
-                att.get("symbol", ""),
-            )
+            abs_key = _absence_key(att)
             if abs_key not in self._seen_absence_keys:
                 _add_lru(self._seen_absence_keys, abs_key)
                 _LOGGER.debug(
@@ -890,14 +969,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "is_late": bool(att.get("is_late", False)),
                 }
 
-        # Cache sprzed v4.0 nie ma klucza "homework" — seen-set jest pusty,
-        # wiec pierwsza lista tylko seeduje (bez eventow), jak przy _first_run.
-        if "homework" not in (self.data or {}):
-            for hw in homework:
-                _add_lru(self._seen_homework_keys, _homework_key(hw))
-            homework = []
-
-        for hw in homework:
+    def _emit_homework(self, homework: list[dict] | None) -> None:
+        for hw in homework or []:
             hw_key = _homework_key(hw)
             if hw_key not in self._seen_homework_keys:
                 _add_lru(self._seen_homework_keys, hw_key)
@@ -915,7 +988,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "days_until": hw.get("days_until"),
                 }
 
-        for ev in schedule:
+    def _emit_schedule(self, schedule: list[dict] | None) -> None:
+        for ev in schedule or []:
             ev_key = _schedule_key(ev)
             if ev_key not in self._seen_schedule_keys:
                 _add_lru(self._seen_schedule_keys, ev_key)
@@ -937,16 +1011,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "days_until": ev.get("days_until", 0),
                 }
 
-        # Cache sprzed uwag nie ma klucza "notes" — tylko seedujemy.
-        notes = notes or []
-        if "notes" not in (self.data or {}):
-            for note in notes:
-                _add_lru(self._seen_note_ids, note.get("id"))
-            notes = []
-
+    def _emit_notes(self, notes: list[dict] | None) -> None:
         # Lista jest od najnowszej; od najstarszej, zeby w buforze zostala
         # najnowsza nowa uwaga.
-        for note in reversed(notes):
+        for note in reversed(notes or []):
             note_id = note.get("id")
             if note_id not in self._seen_note_ids:
                 _add_lru(self._seen_note_ids, note_id)
@@ -956,13 +1024,8 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     for k in ("id", "date", "text", "kind", "category", "teacher")
                 }
 
-        # Cache sprzed zachowania nie ma klucza "behavior" — tylko seedujemy.
+    def _emit_behavior(self, behavior: dict | None) -> None:
         behavior = behavior or {}
-        if "behavior" not in (self.data or {}):
-            for key in _behavior_keys(behavior):
-                _add_lru(self._seen_behavior_keys, key)
-            behavior = {}
-
         # Wpisy od najnowszego; od najstarszego, zeby w buforze zostal najnowszy.
         for entry in reversed(behavior.get("entries") or []):
             key = _behavior_entry_key(entry)

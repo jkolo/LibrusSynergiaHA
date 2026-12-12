@@ -88,17 +88,13 @@ async def test_unparseable_date_goes_last_with_none(hass, client):
 
 
 async def test_parse_error_returns_none(hass, client):
-    """ParseError is transient for _with_retry: re-auth, retry, then None."""
-    async def _reauth():
-        client._client = MagicMock()
-        client._token = "fake"
-        return True
-
+    """ParseError: None bez re-logowania i bez ponowienia (cache zostaje)."""
     with patch(
         "custom_components.librus_apix.get_homework",
         side_effect=ParseError("layout changed"),
     ) as mock_get, patch.object(
-        client, "async_authenticate", AsyncMock(side_effect=_reauth)
-    ):
+        client, "async_authenticate", AsyncMock()
+    ) as auth:
         assert await client.async_get_homework() is None
-    assert mock_get.call_count == 2
+    assert mock_get.call_count == 1
+    auth.assert_not_called()

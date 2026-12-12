@@ -33,8 +33,9 @@ async def test_authenticate_raises_maintenance_on_503(mock_student_info) -> None
             await api_client.async_authenticate()
 
 
-async def test_authenticate_returns_false_on_auth_error(mock_student_info) -> None:
-    """AuthorizationError (wrong password) should return False, not raise."""
+async def test_authenticate_first_rejection_is_transient(mock_student_info) -> None:
+    """Pierwsze AuthorizationError (zle haslo) = LibrusTransientError + backoff."""
+    from custom_components.librus_apix import LibrusTransientError
     from librus_apix.exceptions import AuthorizationError
 
     with (
@@ -47,8 +48,9 @@ async def test_authenticate_returns_false_on_auth_error(mock_student_info) -> No
         mock_new_client.return_value = fake_client
 
         api_client = LibrusApiClient(username="user", password="pass", humanize=False)
-        result = await api_client.async_authenticate()
-        assert result is False
+        with pytest.raises(LibrusTransientError):
+            await api_client.async_authenticate()
+        assert api_client._auth_failures == 1
 
 
 # ---------------------------------------------------------------------------
@@ -82,8 +84,10 @@ async def test_with_retry_raises_auth_error_on_repeated_auth_failure() -> None:
         patch("custom_components.librus_apix.pick_user_agent", return_value="ua"),
     ):
         api_client = LibrusApiClient(username="user", password="pass", humanize=False)
-        # async_authenticate returns False twice → auth failure
-        api_client.async_authenticate = AsyncMock(return_value=False)
+        # drugie odrzucenie hasla z rzedu → LibrusAuthError
+        api_client.async_authenticate = AsyncMock(
+            side_effect=LibrusAuthError("rejected twice")
+        )
 
         with pytest.raises(LibrusAuthError):
             await api_client._with_retry("test_label", lambda c: None)

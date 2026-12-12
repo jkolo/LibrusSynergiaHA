@@ -26,6 +26,7 @@
       }
     },
     "error": {
+      "invalid_auth": "Invalid username or password.",
       "cannot_connect": "Failed to connect to Librus. Please check your credentials.",
       "unknown": "Unexpected error occurred"
     },
