@@ -505,3 +505,92 @@ def test_schedule_description_keeps_real_lesson_number():
         "event_type": "exam", "lesson_number": 7, "hour": "",
     })
     assert "Lekcja nr: 7" in ev.description
+
+
+# ---------------------------------------------------------------------------
+# Plan lekcji: przesuniecie, przekreslona lekcja, dzien wolny z terminarza
+# ---------------------------------------------------------------------------
+
+
+def test_lesson_shifted_here_is_tagged_przesunieta():
+    ev = _lesson_to_calendar_event(_lesson({"przesunięcie": {
+        "teacher_swap": "A -> A", "subject_swap": "Historia",
+        "classroom_swap": "25 -> [brak]", "date_added": "2026-11-08 nd.",
+    }}))
+    assert ev.summary == "↔️ [PRZESUNIETA] 1. matematyka"
+
+
+def test_struck_lesson_is_cancelled_even_with_a_shift_note():
+    """Przekreslona komorka ma klucz "przesuniecie", ale lekcji tu nie ma."""
+    period = _lesson({"przesunięcie": {"teacher_swap": "", "subject_swap": "",
+                                       "classroom_swap": "", "date_added": ""}})
+    period["struck"] = True
+    ev = _lesson_to_calendar_event(period)
+    assert ev.summary == "❌ [ODWOLANE] 1. matematyka"
+    assert "przekreślona" in ev.description
+
+
+def test_struck_flag_alone_is_cancelled():
+    period = _lesson({})
+    period["struck"] = True
+    assert _lesson_to_calendar_event(period).summary == "❌ [ODWOLANE] 1. matematyka"
+
+
+def test_day_off_from_schedule_wins_over_other_tags():
+    period = _lesson({"zastępstwo": {"teacher_swap": "a -> b"}})
+    period["day_off"] = True
+    assert _lesson_to_calendar_event(period).summary == "🏖️ [WOLNE] 1. matematyka"
+
+
+def test_day_off_false_and_missing_do_not_tag():
+    for extra in ({"day_off": False, "struck": False}, {}):
+        period = {**_lesson({}), **extra}
+        assert _lesson_to_calendar_event(period).summary == "1. matematyka"
+
+
+def test_lesson_number_zero_is_kept_in_summary():
+    period = _lesson({})
+    period["lesson_number"] = 0
+    assert _lesson_to_calendar_event(period).summary == "0. matematyka"
+    period["lesson_number"] = None
+    assert _lesson_to_calendar_event(period).summary == "matematyka"
+
+
+def test_schedule_event_uses_real_hours_from_to_and_link():
+    from datetime import datetime
+
+    ev = _schedule_event_to_calendar_event({
+        "date": "2026-11-28", "title": "Spotkanie / lekcja online", "subject": "",
+        "event_type": "other", "hour": "08:55", "hour_to": "10:35",
+        "lesson_number": "unknown", "link": "https://liblink.pl/abc",
+    })
+    assert isinstance(ev.start, datetime)
+    assert (ev.start.hour, ev.start.minute) == (8, 55)
+    assert (ev.end.hour, ev.end.minute) == (10, 35)
+    assert "Godzina: 08:55 - 10:35" in ev.description
+    assert "Lekcja nr" not in ev.description
+    assert "Link: https://liblink.pl/abc" in ev.description
+
+
+def test_schedule_event_without_hour_to_keeps_45_minutes():
+    ev = _schedule_event_to_calendar_event({
+        "date": "2026-11-28", "title": "x", "event_type": "other", "hour": "08:00",
+    })
+    assert (ev.end - ev.start).total_seconds() == 45 * 60
+
+
+@pytest.mark.parametrize(
+    ("event_type", "prefix"),
+    [
+        ("cancelled", "❌ [ODWOLANE]"),
+        ("substitution", "🔄 [ZASTEPSTWO]"),
+        ("lesson_shift", "↔️ [PRZESUNIECIE]"),
+        ("trip", "🚌 [WYCIECZKA]"),
+        ("parent_meeting", "👪 [ZEBRANIE]"),
+    ],
+)
+def test_schedule_new_event_types_have_tags(event_type, prefix):
+    ev = _schedule_event_to_calendar_event({
+        "date": "2026-11-28", "title": "Wpis", "subject": "", "event_type": event_type,
+    })
+    assert ev.summary.startswith(prefix)

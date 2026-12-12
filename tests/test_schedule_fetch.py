@@ -159,3 +159,43 @@ async def test_exam_about_a_reading_stays_exam(hass, client):
     result = await _fetch(client, event)
     assert result[0]["event_type"] == "exam"
     assert result[0]["is_exam"] is True
+
+
+# ---------------------------------------------------------------------------
+# Nowe typy (wlasna klasyfikacja: schedule_types.classify_event)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("subject", "title", "event_type", "is_exam"),
+    [
+        ("Biologia", "Kartkówka odwołana", "cancelled", False),
+        ("Wychowanie fizyczne", "Lekcja odwołana", "cancelled", False),
+        ("Fizyka", "Klasówka", "class_test", True),
+        ("", "Wycieczka klasowa do muzeum", "trip", False),
+        ("", "Zebranie z rodzicami", "parent_meeting", False),
+        ("Historia", "Przesunięcie z Nowak Jan na lekcji nr: 7 (Historia)", "lesson_shift", False),
+    ],
+)
+async def test_new_event_types(hass, client, subject, title, event_type, is_exam):
+    result = await _fetch(client, _raw_event(subject, title))
+    assert result[0]["event_type"] == event_type
+    assert result[0]["is_exam"] is is_exam
+    assert result[0]["is_day_off"] is False
+
+
+async def test_only_exams_drops_cancelled_quiz(hass, client):
+    schedule = defaultdict(list)
+    schedule[date.today().day].append(_raw_event("Biologia", "Kartkówka odwołana"))
+    with patch(
+        "custom_components.librus_apix._fetch_schedule_month", return_value=(schedule, False)
+    ):
+        result = await client.async_get_schedule_events(months_ahead=1, only_exams=True)
+    assert result == []
+
+
+async def test_day_off_keywords_from_the_plan(hass, client):
+    for title in ("Ferie zimowe", "Dzień dyrektorski", "Przerwa świąteczna"):
+        result = await _fetch(client, _raw_event("", title))
+        assert result[0]["event_type"] == "day_off", title
+        assert result[0]["is_day_off"] is True

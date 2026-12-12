@@ -17,7 +17,7 @@ from .test_coordinator import fake_client  # noqa: F401  (fixture)
 
 SECTIONS = {
     "async_get_schedule_events": ("schedule", [{"date": "2099-01-01", "title": "S", "subject": "m", "is_exam": True}]),
-    "async_get_timetable_events": ("timetable", [{"date": "2099-01-01", "subject": "m", "lesson_number": 1}]),
+    "async_get_timetable_events": ("timetable", [{"date": "2099-01-01", "subject": "m", "lesson_number": 1, "day_off": False}]),
     "async_get_attendance": ("attendance", [{"date": "2099-01-01", "symbol": "ob"}]),
     "async_get_announcements": ("announcements", [{"date": "2099-01-01", "title": "A"}]),
 }
@@ -65,7 +65,8 @@ async def test_empty_list_is_a_valid_result(hass, fake_client):
 
 async def test_coordinator_passes_previous_lists_to_fetchers(hass, fake_client):
     prev_schedule = [{"date": "2099-01-01", "title": "S", "subject": "m", "is_exam": True}]
-    prev_timetable = [{"date": "2099-01-01", "subject": "m"}]
+    # `day_off` to pole pochodne (koordynator ustawia je w kazdym cyklu).
+    prev_timetable = [{"date": "2099-01-01", "subject": "m", "day_off": False}]
     fake_client.async_get_schedule_events = AsyncMock(return_value=prev_schedule)
     fake_client.async_get_timetable_events = AsyncMock(return_value=prev_timetable)
     coordinator = LibrusDataUpdateCoordinator(hass, fake_client)

@@ -693,3 +693,22 @@ async def test_upgrade_cache_without_notes_does_not_fire(hass: HomeAssistant, fa
     await hass.async_block_till_done()
 
     assert coordinator.consume_pending_event("new_note") is None
+
+
+async def test_coordinator_marks_timetable_in_both_result_branches(hass, fake_client):
+    schedule = [{
+        "date": "2099-01-05", "title": "Ferie", "subject": "", "is_day_off": True,
+        "is_exam": False, "event_type": "day_off",
+    }]
+    timetable = [{"date": "2099-01-05", "lesson_number": 1}, {"date": "2099-01-06", "lesson_number": 1}]
+    fake_client.async_get_schedule_events = AsyncMock(return_value=schedule)
+    fake_client.async_get_timetable_events = AsyncMock(return_value=timetable)
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+
+    await coordinator.async_refresh()
+    assert [l["day_off"] for l in coordinator.data["timetable"]] == [True, False]
+
+    # Oceny sie nie pobraly: galaz z cache, plan nadal oznaczony.
+    fake_client.async_get_grades = AsyncMock(return_value=None)
+    await coordinator.async_refresh()
+    assert [l["day_off"] for l in coordinator.data["timetable"]] == [True, False]

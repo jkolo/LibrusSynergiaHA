@@ -181,6 +181,25 @@ def _attach_topics(timetable: list[dict], topics: list[dict]) -> list[dict]:
     return result
 
 
+def _mark_days_off(timetable: list[dict], schedule: list[dict]) -> list[dict]:
+    """Kopie lekcji planu z `day_off` (True/False) wg dni wolnych z terminarza.
+
+    Dzien wolny ucznia to wpis terminarza z `is_day_off`; nieobecnosc
+    nauczyciela (`teacher_absence`) nim nie jest. Flage ustawiamy na kazdej
+    lekcji (takze False), zeby stara wartosc z cache nie przezyla usunietego
+    dnia wolnego.
+    """
+    days_off = {
+        ev.get("date")
+        for ev in schedule or []
+        if ev.get("is_day_off") and ev.get("event_type") != "teacher_absence"
+    }
+    return [
+        {**period, "day_off": period.get("date") in days_off}
+        for period in timetable
+    ]
+
+
 def _is_recent(date_str: str) -> bool:
     """Return True if `date_str` parses to today or yesterday."""
     if not date_str:
@@ -703,11 +722,16 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         if schedule_all is not None
                         else prev.get("schedule", [])
                     ),
-                    "timetable": _attach_topics(
-                        timetable
-                        if timetable is not None
-                        else prev.get("timetable", []),
-                        topics_list,
+                    "timetable": _mark_days_off(
+                        _attach_topics(
+                            timetable
+                            if timetable is not None
+                            else prev.get("timetable", []),
+                            topics_list,
+                        ),
+                        schedule_all
+                        if schedule_all is not None
+                        else prev.get("schedule", []),
                     ),
                     "attendance": (
                         attendance
@@ -798,8 +822,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "messages": annotated_messages,
                 "upcoming_exams": exams_list,
                 "schedule": schedule_list,
-                "timetable": _attach_topics(
-                    _keep(timetable, "timetable"), topics_list
+                "timetable": _mark_days_off(
+                    _attach_topics(_keep(timetable, "timetable"), topics_list),
+                    schedule_list,
                 ),
                 "attendance": attendance_list,
                 "attendance_frequency": attendance_frequency,

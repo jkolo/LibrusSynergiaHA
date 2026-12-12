@@ -67,6 +67,7 @@ from .coordinator import LibrusDataUpdateCoordinator
 from .grade_values import POINT_RANGE_RE, parse_grade_value
 from .humanize import build_headers, pick_user_agent
 from .schedule_parser import clean_details, parse_month, substitution_subject
+from .schedule_types import EXAM_TYPES, classify_event, is_day_off_type
 from .timetable_parser import parse_week, week_param
 
 T = TypeVar("T")
@@ -137,14 +138,6 @@ def _fetch_timetable_week(
             monday.date(), err,
         )
     return get_timetable(client, monday), True
-
-
-_PL_ASCII = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
-
-
-def _fold_pl(text: str) -> str:
-    """Lowercase + polskie znaki na ASCII ("Kartkówka" -> "kartkowka")."""
-    return (text or "").translate(_PL_ASCII).lower()
 
 
 # Polskie nazwy dni tygodnia (date.weekday(): 0 = poniedzialek) — stala
@@ -1546,19 +1539,6 @@ class LibrusApiClient:
         """
         today = _date.today()
 
-        # Slowa kluczowe wykluczajace - jesli wystapia, event jest klasyfikowany
-        # jako dzien_wolny (Librus pokazuje "Egzamin osmoklasisty - dzien wolny"
-        # jako event, ale to dzien wolny od zajec, nie sprawdzian).
-        # Haystack jest znormalizowany przez _fold_pl, wiec slowa kluczowe
-        # sa ASCII ("kartkowka" lapie tez "Kartkówka").
-        exclude_keywords = (
-            "dzien wolny",
-            "wolne od zaj",
-            "wolny od zaj",
-        )
-        # href zawierajacy "wolne" wskazuje na dzien wolny w terminarzu Librusa
-        exclude_href_fragments = ("szczegoly_wolne", "wolne")
-
         # Pobierz schedule dla biezacego + nastepnych miesiecy
         month_year_pairs: list[tuple[int, int]] = []
         for offset in range(months_ahead):
@@ -1605,53 +1585,21 @@ class LibrusApiClient:
                 if event_date < today:
                     continue  # przeszle pomijamy
 
-                title = _fold_pl(event.title)
                 # Zastepstwo: przedmiot z konca tytulu (takze po sciezce awaryjnej).
                 subject = substitution_subject(event.subject, event.title)
                 # Szczegoly tooltipu bez "unknown", z wieloliniowym Opis.
                 data_dict = clean_details(event.data)
-                category_str = _fold_pl(str(data_dict.get("Kategoria", "")))
-                type_str = _fold_pl(str(data_dict.get("Typ", "")))
-                haystack = f"{title} {category_str} {type_str}"
-                href_lower = (event.href or "").lower()
-
-                # Nieobecnosc nauczyciela ("Nieobecność:" / "Nauczyciel: X")
-                # Librus linkuje jak dzien wolny (szczegoly_wolne), ale uczen
-                # ma zajecia (zastepstwo/odwolana lekcja) — to nie dzien wolny.
-                is_teacher_absence = _fold_pl(subject).startswith("nieobecnosc")
-                is_day_off = not is_teacher_absence and (
-                    any(ex in haystack for ex in exclude_keywords)
-                    or any(frag in href_lower for frag in exclude_href_fragments)
+                # Kody angielskie; calendar.py mapuje je na polskie tagi w summary.
+                event_type = classify_event(
+                    title=event.title or "",
+                    subject=subject,
+                    category=str(data_dict.get("Kategoria", "")),
+                    type_=str(data_dict.get("Typ", "")),
+                    description=str(data_dict.get("Opis", "")),
+                    href=event.href or "",
                 )
-                # Machine-readable classification for calendar tagging.
-                # Values are English codes; calendar.py maps them to Polish
-                # display tags (SPRAWDZIAN, KARTKOWKA, ...) in summaries.
-                if is_teacher_absence:
-                    event_type = "teacher_absence"
-                elif is_day_off:
-                    event_type = "day_off"
-                elif "sprawdzian" in haystack:
-                    event_type = "exam"
-                elif "kartkow" in haystack:
-                    event_type = "quiz"
-                elif "praca klasowa" in haystack:
-                    event_type = "class_test"
-                elif "praca kontrolna" in haystack:
-                    event_type = "assessment"
-                elif "wypracowanie klasowe" in haystack:
-                    event_type = "essay_test"
-                elif "test " in haystack:
-                    event_type = "test"
-                elif "lektur" in f"{haystack} {_fold_pl(str(data_dict.get('Opis', '')))}":
-                    # Lektury nie maja kategorii w Librusie — wpis "Inne." z
-                    # opisem "Lektury - ...". Opis sprawdzamy tylko tutaj (po
-                    # sprawdzianach), zeby "Sprawdzian z lektury" zostal exam.
-                    event_type = "reading"
-                else:
-                    event_type = "other"
-                is_exam = event_type in (
-                    "exam", "quiz", "class_test", "assessment", "essay_test", "test",
-                )
+                is_day_off = is_day_off_type(event_type)
+                is_exam = event_type in EXAM_TYPES
 
                 if only_exams and not is_exam:
                     continue
