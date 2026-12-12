@@ -627,6 +627,10 @@ def _attrs_latest_announcement(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Dlugosc opisu slownego oceny w atrybutach (limit recordera 16 KB).
+_DESCRIPTION_TEXT_LIMIT = 200
+
+
 def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
     """One grade for the `grade_details` attribute (compact)."""
     detail = {
@@ -648,6 +652,8 @@ def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
     # Pola opcjonalne tylko gdy sa — atrybuty musza zmiescic sie w 16 KB.
     if g.get("percent") is not None:
         detail["percent"] = g["percent"]
+    if g.get("description_text"):
+        detail["description_text"] = g["description_text"][:_DESCRIPTION_TEXT_LIMIT]
     return detail
 
 

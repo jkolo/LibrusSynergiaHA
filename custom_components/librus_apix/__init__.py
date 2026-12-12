@@ -294,28 +294,65 @@ class LibrusTransientError(Exception):
     """
 
 
-_DESCRIPTIVE_DESC_KEYS = (
-    "Ocena", "Przedmiot", "Obszar oceniania", "Umiejętność",
+# Klucze linii w opisie oceny (tooltip Librusa). Dluzsze przed krotszymi
+# ("Obszar oceniania" przed "Obszar").
+_DESC_KEYS = (
+    "Ocena", "Przedmiot", "Obszar oceniania", "Obszar", "Umiejętność", "Treść oceny",
     "Data", "Nauczyciel", "Dodał", "Kategoria", "Poprawa oceny", "Komentarz",
+    "Licz do średniej", "Waga",
+)
+# Klucz po spacji to zwykly tekst ("odpowiedz Data: wczoraj"), a po innym
+# znaku — to linia sklejona przez librus-apix (`<br/>` usuwane bez separatora:
+# "Licz do średniej: takWaga: 2").
+_DESC_KEY_RE = re.compile(
+    r"(?<![ \t])("
+    + "|".join(re.escape(k) for k in sorted(_DESC_KEYS, key=len, reverse=True))
+    + r"):[ \t]*"
 )
 
 
+def _split_desc(desc: str) -> list[tuple[str, str]]:
+    """Pary (klucz, wartosc) z opisu oceny, w kolejnosci wystapienia.
+
+    Wartosc trwa do nastepnego klucza (takze sklejonego). "Komentarz" jest
+    zawsze ostatni i moze byc wieloliniowy — bierze reszte tekstu.
+    """
+    matches = list(_DESC_KEY_RE.finditer(desc))
+    pairs: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        key = match.group(1)
+        if key == "Komentarz":
+            pairs.append((key, desc[match.end():].strip()))
+            break
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(desc)
+        pairs.append((key, desc[match.end():end].strip()))
+    return pairs
+
+
 def _parse_descriptive_desc(desc: str) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for line in desc.split("\n"):
-        line = line.strip()
-        for key in _DESCRIPTIVE_DESC_KEYS:
-            if line.startswith(f"{key}:"):
-                result[key] = line[len(key) + 1:].strip()
-                break
-    # Komentarz może być wieloliniowy — wyciągnij pełną zawartość z oryginalnego stringa.
-    komm_idx = desc.find("\nKomentarz:")
-    if komm_idx != -1:
-        result["Komentarz"] = desc[komm_idx + len("\nKomentarz:"):].strip()
-    return result
+    """Opis oceny jako slownik klucz -> wartosc (przy powtorzeniu wygrywa ostatni)."""
+    return dict(_split_desc(desc))
 
 
-_COUNTS_RE = re.compile(r"Licz do średniej:\s*(\w+)", re.IGNORECASE)
+def _join_lines(text: str) -> str:
+    return " · ".join(line.strip() for line in text.split("\n") if line.strip())
+
+
+def _grade_description_text(desc: str) -> str:
+    """Slowny opis oceny: "Treść oceny" (nowy schemat) albo druga linia "Ocena:".
+
+    librus-apix zaczyna desc od "Ocena: <symbol>"; przy ocenach T/np Librus
+    dodaje w tooltipie druga linie "Ocena: <opis>" (czasem wieloliniowa).
+    """
+    pairs = _split_desc(desc or "")
+    for key, value in pairs:
+        if key == "Treść oceny" and value:
+            return _join_lines(value)
+    ocena = [value for key, value in pairs if key == "Ocena"]
+    return _join_lines(ocena[1]) if len(ocena) > 1 else ""
+
+
+_COUNTS_RE = re.compile(r"Licz do średniej:\s*(tak|nie)", re.IGNORECASE)
 _WEIGHT_RE = re.compile(r"Waga:\s*(\d+)")
 
 
@@ -324,7 +361,8 @@ def _tooltip_counts_and_weight(desc: str) -> tuple[bool | None, int | None]:
 
     librus-apix defaults both to False / 0 when the lines are missing, but
     schools without weighted averages never show them — so a missing line
-    means "Librus does not say" (None), not "does not count".
+    means "Librus does not say" (None), not "does not count". The regexes
+    tolerate lines glued by librus-apix ("Licz do średniej: takWaga: 2").
     """
     counts_match = _COUNTS_RE.search(desc)
     counts = counts_match.group(1).lower() == "tak" if counts_match else None
@@ -1101,6 +1139,7 @@ class LibrusApiClient:
                             "date": grade.date,
                             "category": grade.category,
                             "description": _parsed.get("Poprawa oceny", ""),
+                            "description_text": _grade_description_text(_desc_raw),
                             "title": _parsed.get("Komentarz", ""),
                             "comment": "",
                             "teacher": getattr(grade, "teacher", ""),
@@ -1115,27 +1154,39 @@ class LibrusApiClient:
                         if desc_grade.semester != current_sem:
                             continue
                         grade_val = desc_grade.grade.strip()
-                        # Akceptuj wartosc jesli po usunieciu +/- jest cyfra (1-6).
-                        if grade_val and grade_val.replace("+", "").replace("-", "").isdigit():
-                            desc = getattr(desc_grade, "desc", "") or ""
-                            parsed = _parse_descriptive_desc(desc)
-                            all_grades.append({
-                                "subject": subject,
-                                "grade": desc_grade.grade,
-                                "value": None,
-                                # Librus nie podaje wagi ocen opisowych — None
-                                # (nie wiemy), False wyrzucaloby je ze sredniej.
-                                "counts": None,
-                                "weight": None,
-                                "date": desc_grade.date,
-                                "category": parsed.get("Umiejętność", ""),
-                                "description": "",
-                                "title": "",
-                                "comment": parsed.get("Komentarz", ""),
-                                "teacher": parsed.get("Nauczyciel", ""),
-                                "semester": desc_grade.semester,
-                                "type": "descriptive",
-                            })
+                        # Pusty symbol to wiersz podsumowania semestru z
+                        # biblioteki. Reszta idzie do wyswietlenia, tez
+                        # nienumeryczna (W/Z/N/OO) — wtedy value=None.
+                        if not grade_val:
+                            continue
+                        desc = getattr(desc_grade, "desc", "") or ""
+                        parsed = _parse_descriptive_desc(desc)
+                        scale, percent = parse_grade_value(grade_val)
+                        all_grades.append({
+                            "subject": subject,
+                            "grade": desc_grade.grade,
+                            "value": scale,
+                            "percent": percent,
+                            # Librus nie podaje wagi ocen opisowych — None
+                            # (nie wiemy), False wyrzucaloby je ze sredniej.
+                            "counts": None,
+                            "weight": None,
+                            "date": desc_grade.date,
+                            "category": (
+                                parsed.get("Kategoria")
+                                or parsed.get("Obszar")
+                                or parsed.get("Obszar oceniania")
+                                or parsed.get("Umiejętność")
+                                or ""
+                            ),
+                            "description": "",
+                            "description_text": _grade_description_text(desc),
+                            "title": "",
+                            "comment": parsed.get("Komentarz", ""),
+                            "teacher": parsed.get("Nauczyciel") or getattr(desc_grade, "teacher", ""),
+                            "semester": desc_grade.semester,
+                            "type": "descriptive",
+                        })
 
             return all_grades
 

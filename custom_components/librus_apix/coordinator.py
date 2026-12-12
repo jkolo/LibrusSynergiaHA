@@ -730,6 +730,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "date": grade["date"],
                     "category": grade["category"],
                     "description": grade.get("description", ""),
+                    "description_text": grade.get("description_text", ""),
                     "title": grade.get("title", ""),
                     "comment": grade.get("comment", ""),
                     "teacher": grade["teacher"],
