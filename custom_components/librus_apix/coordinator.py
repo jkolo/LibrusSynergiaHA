@@ -489,9 +489,15 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch fresh data from the Librus API."""
-        from . import LibrusAuthError, LibrusMaintenanceError  # local import to avoid circular at module import
+        from . import (  # local import to avoid circular at module import
+            LibrusAuthError,
+            LibrusMaintenanceError,
+            _current_semester,
+            _merge_point_grades,
+        )
 
-        current_semester = 1 if date.today().month >= 9 else 2
+        # Regula miesiecy; po pobraniu ocen zastepuje ja semestr ustalony z danych.
+        current_semester = _current_semester()
 
         try:
             # Endpoint fetchers, addressed by name. Order is shuffled below
@@ -556,6 +562,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             behavior_data = (
                 behavior if behavior is not None
                 else (self.data or {}).get("behavior", {})
+            )
+            # Srednie Librusa z tego samego pobrania — jak zachowanie.
+            librus_averages = await self.client.async_get_librus_averages()
+            librus_averages_data = (
+                librus_averages if librus_averages is not None
+                else (self.data or {}).get("librus_averages", {})
             )
             messages = results["messages"]
             schedule_all = results["schedule"]
@@ -628,10 +640,21 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # udane w tym cyklu — nie wolno seedowac z niepelnych danych.
             partial = self.client.take_partial()
             partial = partial if isinstance(partial, (set, frozenset)) else set()
+            decided_semester = getattr(self.client, "grades_semester", None)
+            if decided_semester in (1, 2):
+                current_semester = decided_semester
+            if grades is not None and "grades" in partial:
+                # Sekcja punktowa sie nie sparsowala: zostaja punktowe oceny z
+                # poprzedniego cyklu, zeby nie znikaly i nie wracaly jako nowe.
+                prev_points = [
+                    g for g in (self.data or {}).get("grades") or []
+                    if g.get("type") == "points"
+                ]
+                grades = _merge_point_grades(grades, prev_points, current_semester)
             fetched_ok = {
                 domain for domain, ok in (
                     ("messages", messages is not None),
-                    ("grades", grades is not None),
+                    ("grades", grades is not None and "grades" not in partial),
                     (
                         "upcoming_exams",
                         schedule_all is not None and "schedule" not in partial,
@@ -701,6 +724,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "homework": homework_list,
                     "notes": notes_list,
                     "behavior": behavior_data,
+                    "librus_averages": librus_averages_data,
                     "lesson_topics": topics_list,
                     "current_semester": current_semester,
                 }
@@ -723,12 +747,16 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "subject": subject,
                     "grade": grade["grade"],
                     "value": grade.get("value"),
+                    "percent": grade.get("percent"),
+                    "max_points": grade.get("max_points"),
                     "counts": grade.get("counts"),
                     "weight": grade.get("weight"),
                     "date": grade["date"],
                     "category": grade["category"],
                     "description": grade.get("description", ""),
+                    "description_text": grade.get("description_text", ""),
                     "title": grade.get("title", ""),
+                    "comment": grade.get("comment", ""),
                     "teacher": grade["teacher"],
                     "semester": grade.get("semester"),
                     "type": grade.get("type", "numeric"),
@@ -780,6 +808,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "homework": homework_list,
                 "notes": notes_list,
                 "behavior": behavior_data,
+                "librus_averages": librus_averages_data,
                 "lesson_topics": topics_list,
                 "current_semester": current_semester,
             }
@@ -909,6 +938,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "subject": grade["subject"],
                     "grade": grade["grade"],
                     "value": grade.get("value"),
+                    "percent": grade.get("percent"),
+                    "max_points": grade.get("max_points"),
+                    "type": grade.get("type", "numeric"),
                     "weight": grade.get("weight"),
                     "date": grade["date"],
                     "category": grade["category"],

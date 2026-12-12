@@ -6,8 +6,11 @@ replaced, but not its date. The replaced grade carries no marker at all, so
 the link is reconstructed here: same subject, same value and category, dated
 on or before the correction.
 
-When more than one grade fits, the original is not guessed: the correction
-keeps ``date: None`` and no grade is marked as replaced.
+When more than one grade fits, list order decides: librus-apix appends the
+bracketed ``[original, correction]`` groups after the normal grades, so the
+original is the candidate directly before its correction. Without such a
+neighbour the original is not guessed: the correction keeps ``date: None``
+and no grade is marked as replaced.
 """
 
 from __future__ import annotations
@@ -117,6 +120,8 @@ def link_grade_corrections(grades: list[dict[str, Any]]) -> list[dict[str, Any]]
             )
             and not _is_later(other.get("date"), correction.get("date"))
         ]
+        if len(candidates) > 1:
+            candidates = [position for position in candidates if position == index - 1]
         if len(candidates) != 1 or _closes_loop(candidates[0], index):
             continue
 

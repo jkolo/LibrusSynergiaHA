@@ -24,6 +24,7 @@ from homeassistant.util import slugify
 
 from .coordinator import _BEHAVIOR_GRADE_FIELDS, LibrusDataUpdateCoordinator
 from .entity import LibrusBaseEntity
+from .grade_values import parse_grade_value
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,19 +36,18 @@ PARALLEL_UPDATES = 0  # All entities read from coordinator, no per-entity I/O.
 # ---------------------------------------------------------------------------
 
 
-def _grade_average(grades: list[dict]) -> float | None:
-    """Compute the (weighted) average of Polish-style grades (e.g. '4+', '5-').
+def _counted_values(
+    grades: list[dict],
+) -> list[tuple[float | None, float | None, int, float | None, float | None]]:
+    """`(skala, procent, waga, punkty, max)` ocen, ktore wchodza do sredniej.
 
-    Plus modifier adds 0.5; minus subtracts 0.25. Invalid entries are skipped,
-    and so are grades that were replaced by a correction (`corrected_by`) —
-    the correction counts instead.
-
-    Weights apply only where Librus states them: `counts is False` or
-    `weight == 0` leaves a grade out, a missing weight (None) counts as 1.
-    Schools without weighted averages give None everywhere — plain mean.
+    Pomijane sa oceny poprawione (`corrected_by` — liczy sie poprawa) i te,
+    ktorych Librus nie wlicza: `counts is False` albo `weight == 0`.
+    Waga obowiazuje tylko tam, gdzie Librus ja podaje; brak (None) to 1.
+    `punkty`/`max` — surowe punkty oceny punktowej ze znanym zakresem
+    (do sredniej procentowej liczonej z sum punktow).
     """
-    total = 0.0
-    weights = 0
+    values: list[tuple[float | None, float | None, int, float | None, float | None]] = []
     for g in grades:
         if g.get("corrected_by") or g.get("counts") is False:
             continue
@@ -56,19 +56,56 @@ def _grade_average(grades: list[dict]) -> float | None:
             weight = 1
         if weight <= 0:
             continue
-        grade_str = g.get("grade", "")
-        try:
-            base = float(grade_str[0])
-            if len(grade_str) > 1:
-                if "+" in grade_str:
-                    base += 0.5
-                elif "-" in grade_str:
-                    base -= 0.25
-        except (ValueError, IndexError):
+        scale, percent = parse_grade_value(g.get("grade", ""), g)
+        if scale is None and percent is None:
             continue
-        total += base * weight
-        weights += weight
-    return round(total / weights, 2) if weights else None
+        points = max_points = None
+        max_raw = g.get("max_points")
+        if percent is not None and isinstance(max_raw, (int, float)) and max_raw > 0:
+            try:
+                points = float(str(g.get("grade", "")).replace(",", "."))
+                max_points = float(max_raw)
+            except ValueError:
+                points = max_points = None
+        values.append((scale, percent, weight, points, max_points))
+    return values
+
+
+def _weighted_mean(pairs: list[tuple[float, int]]) -> float | None:
+    weights = sum(weight for _, weight in pairs)
+    if not weights:
+        return None
+    return round(sum(value * weight for value, weight in pairs) / weights, 2)
+
+
+def _grade_average(grades: list[dict]) -> float | None:
+    """Srednia (wazona) ocen w skali 1-6 ('4+' = 4,5; '5-' = 4,75; '+5' = 5,5).
+
+    Wyniki procentowe/punktowe i oceny spoza skali (`0`, `np`) nie wchodza do
+    tej sredniej — maja wlasna (`_grade_average_percent`). Wagi, oceny
+    niewliczane i poprawione: patrz `_counted_values`.
+    """
+    return _weighted_mean(
+        [(scale, weight) for scale, _, weight, _, _ in _counted_values(grades) if scale is not None]
+    )
+
+
+def _grade_average_percent(grades: list[dict]) -> float | None:
+    """Srednia z wynikow procentowych i punktowych; None gdy ich brak.
+
+    Oceny punktowe ze znanym zakresem sa zliczane punktami (suma punktow /
+    suma maksimow), zeby 100/100 i 14/20 dalo 95, a nie 85. Pozostale wyniki
+    procentowe liczone sa jak punkty z maksimum 100. Wagi mnoza obie sumy.
+    """
+    points_sum = max_sum = 0.0
+    for _, percent, weight, points, max_points in _counted_values(grades):
+        if percent is None:
+            continue
+        if points is None or max_points is None:
+            points, max_points = percent, 100.0
+        points_sum += points * weight
+        max_sum += max_points * weight
+    return round(points_sum * 100 / max_sum, 2) if max_sum else None
 
 
 # ---------------------------------------------------------------------------
@@ -133,8 +170,14 @@ def _attrs_overall_average(data: dict[str, Any]) -> dict[str, Any]:
         for subject, subject_grades in data.get("grades_by_subject", {}).items()
         if _grade_average(subject_grades) is not None
     }
+    all_grades = [
+        g
+        for subject_grades in data.get("grades_by_subject", {}).values()
+        for g in subject_grades
+    ]
     return {
         "averages_by_subject": averages_by_subject,
+        "average_percent": _grade_average_percent(all_grades),
         "semester": data.get("current_semester"),
     }
 
@@ -607,27 +650,56 @@ def _attrs_latest_announcement(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _librus_average(data: dict[str, Any], subject: str) -> float | None:
+    """Srednia przedmiotu wyliczona przez Librus dla biezacego semestru.
+
+    None, gdy szkola nie pokazuje srednich (albo to stary cache bez klucza).
+    Klucze okresow bywaja tekstowe (po zapisie do JSON) lub liczbowe.
+    """
+    periods = (data.get("librus_averages") or {}).get(subject) or {}
+    semester = data.get("current_semester")
+    if semester is None:
+        return None
+    value = periods.get(str(semester), periods.get(semester))
+    return value if isinstance(value, (int, float)) else None
+
+
+# Dlugosc tekstow oceny w atrybutach (limit recordera 16 KB).
+_DESCRIPTION_TEXT_LIMIT = 80
+_COMMENT_LIMIT = 200
+
+
+def _grade_detail(g: dict[str, Any]) -> dict[str, Any]:
+    """One grade for the `grade_details` attribute (compact)."""
+    detail = {
+        "subject": g.get("subject", ""),
+        "grade": g.get("grade", ""),
+        "value": g.get("value"),
+        "date": g.get("date", ""),
+        "category": g.get("category", ""),
+        "description": g.get("description", ""),
+        "weight": g.get("weight"),
+        "counts": g.get("counts"),
+        "teacher": g.get("teacher", ""),
+        "title": (g.get("title") or "")[:_COMMENT_LIMIT],
+        "comment": (g.get("comment") or "")[:_COMMENT_LIMIT],
+        "is_recent": bool(g.get("is_recent", False)),
+        "correction_of": g.get("correction_of"),
+        "corrected_by": g.get("corrected_by"),
+    }
+    # Pola opcjonalne tylko gdy sa — atrybuty musza zmiescic sie w 16 KB.
+    if g.get("percent") is not None:
+        detail["percent"] = g["percent"]
+    if g.get("max_points") is not None:
+        detail["max_points"] = g["max_points"]
+    if g.get("description_text"):
+        detail["description_text"] = g["description_text"][:_DESCRIPTION_TEXT_LIMIT]
+    return detail
+
+
 def _grade_details_view(grades: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build a per-subject grade history with full per-grade context."""
-    return [
-        {
-            "subject": g.get("subject", ""),
-            "grade": g.get("grade", ""),
-            "value": g.get("value"),
-            "date": g.get("date", ""),
-            "category": g.get("category", ""),
-            "description": g.get("description", ""),
-            "weight": g.get("weight"),
-            "counts": g.get("counts"),
-            "teacher": g.get("teacher", ""),
-            "title": g.get("title", ""),
-            "comment": g.get("comment", ""),
-            "is_recent": bool(g.get("is_recent", False)),
-            "correction_of": g.get("correction_of"),
-            "corrected_by": g.get("corrected_by"),
-        }
-        for g in grades
-    ]
+    return [_grade_detail(g) for g in grades]
 
 
 def _attrs_latest_grade(data: dict[str, Any]) -> dict[str, Any]:
@@ -638,6 +710,7 @@ def _attrs_latest_grade(data: dict[str, Any]) -> dict[str, Any]:
         "subject": grade.get("subject", ""),
         "grade": grade.get("grade", ""),
         "value": grade.get("value"),
+        "percent": grade.get("percent"),
         "counts": grade.get("counts"),
         "weight": grade.get("weight"),
         "date": grade.get("date", ""),
@@ -913,7 +986,13 @@ class LibrusSubjectGradesSensor(LibrusBaseEntity, SensorEntity):
             "grade_list": ", ".join(g["grade"] for g in grades),
             "grade_details": _grade_details_view(grades),
             "average": average,
-            "latest_grade": latest,
+            "average_percent": _grade_average_percent(grades),
+            "librus_average": _librus_average(self._data(), self._subject),
+            "latest_grade": (
+                {**_grade_detail(latest), "semester": latest.get("semester"), "type": latest.get("type")}
+                if latest
+                else None
+            ),
             "has_new_grades": any(g["is_recent"] for g in grades),
         }
 
@@ -950,6 +1029,8 @@ class LibrusSubjectAverageSensor(LibrusBaseEntity, SensorEntity):
             "subject": self._subject,
             "grade_list": ", ".join(g["grade"] for g in grades),
             "grade_count": len(grades),
+            "average_percent": _grade_average_percent(grades),
+            "librus_average": _librus_average(self._data(), self._subject),
         }
 
 
