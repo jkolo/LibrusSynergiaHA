@@ -112,7 +112,7 @@ Librus ma okresowe przerwy (zwykle raz dziennie). Wzorzec:
 
 ### Logika semestru
 
-`_current_semester()` w `__init__.py`: miesiące 9–1 → semestr 1, 2–6 → semestr 2 (lipiec/sierpień traktowane jako semestr 2). Wszystkie pobrania ocen (numeric + descriptive) są **filtrowane do bieżącego semestru** już w warstwie `LibrusApiClient`.
+`_current_semester()` w `__init__.py`: miesiące 9–1 → semestr 1, 2–8 → semestr 2 (lipiec/sierpień traktowane jako semestr 2), data z `dt_util.now()`; koordynator woła tę samą funkcję. Wszystkie pobrania ocen (numeric + descriptive) są **filtrowane do bieżącego semestru** już w warstwie `LibrusApiClient`.
 
 ### Parsowanie ocen do średniej
 

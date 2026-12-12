@@ -862,8 +862,8 @@ def _current_semester() -> int:
     Semester 2: February (2) - June (6).
     July/August are summer break - we return 2 (last semester of the year).
     """
-    m = _date.today().month
-    return 1 if m >= 9 else 2
+    m = dt_util.now().date().month
+    return 1 if m >= 9 or m == 1 else 2
 
 
 @dataclass

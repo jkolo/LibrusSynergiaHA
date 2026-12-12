@@ -489,9 +489,13 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch fresh data from the Librus API."""
-        from . import LibrusAuthError, LibrusMaintenanceError  # local import to avoid circular at module import
+        from . import (  # local import to avoid circular at module import
+            LibrusAuthError,
+            LibrusMaintenanceError,
+            _current_semester,
+        )
 
-        current_semester = 1 if date.today().month >= 9 else 2
+        current_semester = _current_semester()
 
         try:
             # Endpoint fetchers, addressed by name. Order is shuffled below
