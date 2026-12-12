@@ -73,7 +73,7 @@ def _add_info(info: dict[str, Any], anchor: Tag | None) -> None:
     })
 
 
-def _cell_info(cell: Tag, chosen: list[Tag]) -> dict[str, Any]:
+def _cell_info(cell: Tag, chosen: list[Tag], *, has_current: bool) -> dict[str, Any]:
     """Opis zmiany z podpowiedzi wybranych wpisow.
 
     Gdy przy zadnym wybranym wpisie nie ma podpowiedzi, a komorka ja ma (inny
@@ -83,7 +83,16 @@ def _cell_info(cell: Tag, chosen: list[Tag]) -> dict[str, Any]:
     for entry in chosen:
         _add_info(info, _tooltip_anchor(entry))
     if not info:
-        _add_info(info, cell.select_one("a"))
+        # Gdy w komorce jest wpis biezacy, `<a>` stojace tuz przed `<s>` to
+        # podpowiedz wpisu przekreslonego — niezmieniona lekcja nie dziedziczy
+        # po niej znacznika przesuniecia.
+        anchors = cell.select("a")
+        if has_current:
+            anchors = [
+                a for a in anchors
+                if (nxt := a.find_next_sibling()) is None or nxt.name != "s"
+            ]
+        _add_info(info, anchors[0] if anchors else None)
     # Etykieta bez podpowiedzi (np. samo "odwolane") — jak w bibliotece.
     for tooltip in cell.select("div.center.plan-lekcji-info"):
         if tooltip.find_parent("a") is None:
@@ -173,7 +182,7 @@ def _parse_rows(periods: list[Tag], recess: list[Tag]) -> list[list[Period]]:
                 date_from,
                 date_to,
                 datetime.strptime(date, "%Y-%m-%d").strftime("%A"),
-                _cell_info(cell, chosen),
+                _cell_info(cell, chosen, has_current=bool(current)),
                 lesson_number,
                 recess_from,
                 recess_to,

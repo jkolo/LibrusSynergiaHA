@@ -148,14 +148,16 @@ def _absence_key(att: dict) -> tuple:
 
 
 def _schedule_key(ev: dict) -> tuple:
-    """Identity of a schedule entry: Librus link when present, else content.
+    """Identity of a schedule entry: (Librus link, date) when present, else content.
 
     Link (`href`, e.g. "szczegoly/7623657") nie zmienia sie przy edycji wpisu,
-    wiec zmiana tytulu/przedmiotu nie daje falszywego "nowego wpisu". Wpisy bez
-    linku (zastepstwa) dziela sie po (data, przedmiot, tytul).
+    wiec zmiana tytulu/przedmiotu nie daje falszywego "nowego wpisu"; data jest
+    w kluczu, wiec przeniesiony sprawdzian alarmuje ponownie. Wpisy bez linku
+    (zastepstwa) dziela sie po (data, przedmiot, tytul). Ten sam klucz ma
+    `new_exam`.
     """
     if href := ev.get("href"):
-        return ("href", href)
+        return ("href", href, ev.get("date", ""))
     return ("content", ev.get("date", ""), ev.get("subject", ""), ev.get("title", ""))
 
 
@@ -364,10 +366,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
         elif domain == "upcoming_exams":
             for exam in data.get("upcoming_exams", []) or []:
-                _add_lru(
-                    self._seen_exam_ids,
-                    (exam["date"], exam["subject"], exam["title"]),
-                )
+                _add_lru(self._seen_exam_ids, _schedule_key(exam))
         elif domain == "announcements":
             for ann in data.get("announcements", []) or []:
                 _add_lru(
@@ -994,7 +993,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _emit_upcoming_exams(self, upcoming_exams: list[dict] | None) -> None:
         for exam in upcoming_exams or []:
-            exam_id = (exam["date"], exam["subject"], exam["title"])
+            exam_id = _schedule_key(exam)
             if exam_id not in self._seen_exam_ids:
                 _add_lru(self._seen_exam_ids, exam_id)
                 _LOGGER.debug(

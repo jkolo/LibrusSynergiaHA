@@ -342,3 +342,27 @@ async def test_fallback_replays_the_fetched_response_to_the_real_library(hass, c
     assert client._client.post.call_count == 1
     assert result[0]["subject"] == "Matematyka / Historia"  # parser biblioteki
     assert client.take_partial() == {"timetable"}
+
+
+def test_unchanged_lesson_does_not_inherit_the_tooltip_of_a_struck_entry():
+    """Sonda: wpis przekreslony ma podpowiedz, biezacy wpis nie ma swojej."""
+    cell = (
+        "<s></s>"
+        + _tooltip(1, 2, "Matematyka", "Nauczyciel A", "110")
+        + "<s>" + _entry("Matematyka", "Nauczyciel A") + "</s>"
+        + _entry("Historia", "Nauczyciel B")
+    )
+    (lesson,) = _monday(cell)
+    assert lesson.subject == "Historia"
+    assert lesson.struck is False
+    assert lesson.info == {}  # bez "przesuniecia" po przekreslonym wpisie
+
+
+def test_struck_only_cell_keeps_its_own_tooltip_via_the_fallback_anchor():
+    cell = (
+        "<s></s>" + _tooltip(3, 7, "Fizyka", "C", "12") + "<br/>"
+        + "<s>" + _entry("Fizyka", "C") + "</s>"
+    )
+    (lesson,) = _monday(cell)
+    assert lesson.struck is True
+    assert "przesunięcie" in lesson.info

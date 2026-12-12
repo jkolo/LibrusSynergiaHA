@@ -30,8 +30,9 @@ def test_seen_schema_is_three():
     assert SEEN_SCHEMA == 3
 
 
-def test_schedule_key_is_the_href_when_present():
-    assert _schedule_key(_ev()) == _schedule_key(_ev(title="Inny tytul", subject="x", date="2099-02-01"))
+def test_schedule_key_is_href_and_date_when_href_present():
+    assert _schedule_key(_ev()) == _schedule_key(_ev(title="Inny tytul", subject="x"))
+    assert _schedule_key(_ev()) != _schedule_key(_ev(date="2099-02-01"))  # przeniesiony
     assert _schedule_key(_ev()) != _schedule_key(_ev(href="szczegoly/8"))
 
 
@@ -96,3 +97,34 @@ async def test_fallback_cycle_emits_no_schedule_events(hass, fake_client):
     assert coordinator.consume_pending_event("new_schedule_event") is None
     assert coordinator.consume_pending_event("new_exam") is None
     assert [e["title"] for e in coordinator.data["schedule"]] == ["Sprawdzian", "Nowy"]
+
+
+async def test_moved_exam_alerts_again_but_retitled_one_does_not(hass, fake_client):
+    fake_client.async_get_schedule_events = AsyncMock(return_value=[_ev()])
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await coordinator.async_refresh()
+
+    fake_client.async_get_schedule_events = AsyncMock(
+        return_value=[_ev(title="Sprawdzian z funkcji")]
+    )
+    await coordinator.async_refresh()
+    assert coordinator.consume_pending_event("new_exam") is None
+    assert coordinator.consume_pending_event("new_schedule_event") is None
+
+    fake_client.async_get_schedule_events = AsyncMock(
+        return_value=[_ev(title="Sprawdzian z funkcji", date="2099-01-12")]
+    )
+    await coordinator.async_refresh()
+    assert coordinator.consume_pending_event("new_exam")["date"] == "2099-01-12"
+    assert coordinator.consume_pending_event("new_schedule_event")["date"] == "2099-01-12"
+
+
+async def test_exam_without_href_keeps_the_content_key(hass, fake_client):
+    fake_client.async_get_schedule_events = AsyncMock(return_value=[_ev(href="")])
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await coordinator.async_refresh()
+    fake_client.async_get_schedule_events = AsyncMock(
+        return_value=[_ev(href=""), _ev(href="", title="Inny")]
+    )
+    await coordinator.async_refresh()
+    assert coordinator.consume_pending_event("new_exam")["title"] == "Inny"
