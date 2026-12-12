@@ -518,7 +518,7 @@ async def test_repair_issue_auth_failed_on_libraryauth_error(
 def _homework(subject: str = "Matematyka", due: str = "2026-10-02") -> dict:
     return {
         "subject": subject, "category": "Zadanie domowe", "teacher": "Anna",
-        "lesson": "Funkcje", "task_date": "2026-09-25", "due_date": due,
+        "topic": "Funkcje", "task_date": "2026-09-25", "due_date": due,
         "due_date_raw": f"{due} piątek", "days_until": 7, "href": "1",
     }
 
@@ -565,7 +565,7 @@ async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client):
         "subject": "Polski",
         "category": "Zadanie domowe",
         "teacher": "Anna",
-        "lesson": "Funkcje",
+        "topic": "Funkcje",
         "task_date": "2026-09-25",
         "due_date": "2026-10-03",
         "days_until": 7,

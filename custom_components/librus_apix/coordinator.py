@@ -121,7 +121,7 @@ def _homework_key(hw: dict) -> tuple:
     """Identity of a homework item for new-item detection."""
     return (
         hw.get("subject", ""), hw.get("due_date_raw", ""),
-        hw.get("category", ""), hw.get("lesson", ""),
+        hw.get("category", ""), hw.get("topic", ""),
     )
 
 
@@ -1039,7 +1039,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "subject": hw.get("subject", ""),
                     "category": hw.get("category", ""),
                     "teacher": hw.get("teacher", ""),
-                    "lesson": hw.get("lesson", ""),
+                    "topic": hw.get("topic", ""),
                     "task_date": hw.get("task_date", ""),
                     "due_date": hw.get("due_date"),
                     "days_until": hw.get("days_until"),

@@ -374,7 +374,7 @@ def test_attendance_tags_cover_all_known_symbols():
 def _hw(**kw):
     base = {
         "subject": "matematyka", "category": "Zadanie domowe",
-        "teacher": "Jan Kowalski", "lesson": "Funkcje liniowe",
+        "teacher": "Jan Kowalski", "topic": "Funkcje liniowe",
         "task_date": "2026-09-25", "due_date": "2026-10-02",
         "due_date_raw": "2026-10-02 piątek", "days_until": 7, "href": "1",
     }

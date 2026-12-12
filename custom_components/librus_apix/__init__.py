@@ -1707,8 +1707,9 @@ class LibrusApiClient:
         generowac dodatkowego ruchu ani sladow otwierania szczegolow.
 
         Returns:
-            Lista dictow: subject, category, teacher, lesson, task_date,
-            due_date (ISO lub None), due_date_raw, days_until, href —
+            Lista dictow: subject (przedmiot), topic (temat zadania), category,
+            teacher, task_date, due_date (ISO lub None), due_date_raw,
+            days_until, href —
             posortowana po due_date (None na koncu).
         """
         today = _date.today()
@@ -1720,11 +1721,13 @@ class LibrusApiClient:
             for hw in get_homework(client, date_from, date_to):
                 due = _parse_librus_date(hw.completion_date)
                 task = _parse_librus_date(hw.task_date)
+                # librus-apix buduje Homework pozycyjnie z komorek wiersza:
+                # `lesson` = komorka 0 (Przedmiot), `subject` = komorka 2 (Temat).
                 result.append({
-                    "subject": hw.subject,
+                    "subject": hw.lesson,
+                    "topic": hw.subject,
                     "category": hw.category,
                     "teacher": hw.teacher,
-                    "lesson": hw.lesson,
                     "task_date": task.isoformat() if task else hw.task_date,
                     "due_date": due.isoformat() if due else None,
                     "due_date_raw": hw.completion_date,

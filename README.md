@@ -237,7 +237,7 @@ content: |
   {% if hw %}
   | Termin | Przedmiot | Kategoria | Temat |
   |--------|-----------|-----------|-------|
-  {% for h in hw %}| **{{ h.due_date or '?' }}** | {{ h.subject }} | {{ h.category }} | {{ h.lesson }} |
+  {% for h in hw %}| **{{ h.due_date or '?' }}** | {{ h.subject }} | {{ h.category }} | {{ h.topic }} |
   {% endfor %}
   {% else %}Brak zadań domowych.{% endif %}
 ```

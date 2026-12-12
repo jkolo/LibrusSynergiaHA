@@ -398,8 +398,8 @@ def _homework_to_calendar_event(raw: dict) -> CalendarEvent | None:
     summary = f"📚 [ZADANIE] {' — '.join(parts)}"
 
     desc_parts: list[str] = []
-    if raw.get("lesson"):
-        desc_parts.append(f"Temat: {raw['lesson']}")
+    if raw.get("topic"):
+        desc_parts.append(f"Temat: {raw['topic']}")
     if raw.get("teacher"):
         desc_parts.append(f"Nauczyciel: {raw['teacher']}")
     if raw.get("task_date"):
