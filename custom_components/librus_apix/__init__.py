@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import email.header
 import email.message
 import hashlib
 import html as html_lib
 import logging
+import os
 import random
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date as _date, datetime as _dt, timedelta
@@ -49,6 +52,7 @@ from librus_apix.schedule import get_schedule
 from librus_apix.student_information import get_student_information
 from librus_apix.timetable import get_timetable
 import requests
+from urllib3.util import parse_url as urllib3_parse_url
 from requests.cookies import RequestsCookieJar
 
 from ._data_store import LibrusDataStore
@@ -899,9 +903,15 @@ def _attendance_stats(
     }
 
 
-_ATTACHMENT_PATH_RE = re.compile(r"^/wiadomosci/pobierz_zalacznik/\d+/\d+$")
+_ATTACHMENT_PATH_RE = re.compile(r"^/wiadomosci/pobierz_zalacznik/[0-9]+/[0-9]+$")
 _ATTACHMENT_MAX_REDIRECTS = 3
+_MESSAGES_MAX_PAGES = 5
+_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
+_ATTACHMENT_NAME_MAX = 200
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
+_KEEP_METHOD_CODES = (307, 308)
+_HTML_PREFIXES = (b"<html", b"<!doctype", b"<head")
+_LOGIN_HINTS = ("login", "loguj", "logowanie", "autoryzacja", "oauth/authorize")
 
 
 class AttachmentDownloadError(Exception):
@@ -923,27 +933,98 @@ def attachment_path(attachment_url: str) -> str | None:
 
 
 def _is_librus_url(url: str) -> bool:
-    """True tylko dla https i hosta librus.pl albo *.librus.pl."""
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    return parts.scheme == "https" and (host == "librus.pl" or host.endswith(".librus.pl"))
+    """True tylko dla https, portu 443 i hosta librus.pl albo *.librus.pl.
+
+    `urlsplit` i parser `requests`/urllib3 inaczej traktuja `\\` i `@`
+    (`https://evil.com\\@a.librus.pl/` laczy sie z evil.com), wiec adresy z
+    takimi znakami odrzucamy, a host liczymy parserem transportu (urllib3).
+    """
+    if not url or any(ord(c) <= 0x20 or ord(c) == 0x7F or c == "\\" for c in url):
+        return False
+    try:
+        parsed = urllib3_parse_url(url)
+        prepared = requests.Request("GET", url).prepare().url or ""
+        host_prepared = (urllib3_parse_url(prepared).host or "").lower()
+    except Exception:  # noqa: BLE001 - kazdy blad parsera = adres odrzucony
+        return False
+    host = (parsed.host or "").lower()
+    if (
+        parsed.scheme != "https"
+        or parsed.auth is not None
+        or "@" in url.split("//", 1)[-1].split("/", 1)[0]
+        or parsed.port not in (None, 443)
+        or host != host_prepared
+    ):
+        return False
+    return host == "librus.pl" or host.endswith(".librus.pl")
+
+
+def _read_attachment_body(response: Any) -> tuple[bytes, str]:
+    """Tresc ostatecznej odpowiedzi (2xx, niepusta, do 25 MB) i jej Content-Type."""
+    if not 200 <= response.status_code < 300:
+        raise AttachmentDownloadError(f"odpowiedz HTTP {response.status_code}")
+    try:
+        declared = int(response.headers.get("Content-Length", 0))
+    except (TypeError, ValueError):
+        declared = 0
+    if declared > _ATTACHMENT_MAX_BYTES:
+        raise AttachmentDownloadError("zalacznik za duzy")
+    chunks: list[bytes] = []
+    size = 0
+    try:
+        for chunk in response.iter_content(65536):
+            size += len(chunk)
+            if size > _ATTACHMENT_MAX_BYTES:
+                raise AttachmentDownloadError("zalacznik za duzy")
+            chunks.append(chunk)
+    finally:
+        response.close()
+    body = b"".join(chunks)
+    if not body:
+        raise AttachmentDownloadError("pusta odpowiedz")
+    content_type = (
+        response.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip()
+    )
+    return body, content_type
+
+
+def _strip_cc_cf(text: str) -> str:
+    return "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf"))
 
 
 def _attachment_filename(content_disposition: str, path: str) -> str:
-    """Nazwa pliku z Content-Disposition (takze RFC 2231), bez sciezek i `..`."""
+    """Nazwa pliku z Content-Disposition, bezpieczna jako nazwa lokalna.
+
+    `filename*` (RFC 2231) ma pierwszenstwo przed `filename`; obslugiwane jest
+    tez RFC 2047. Wynik bez sciezek, `..`, `:`, znakow Cc/Cf (bidi), do 200 znakow.
+    """
     name = ""
     if content_disposition:
+        header = content_disposition
+        star = re.search(r"filename\*\s*=\s*([^;]+)", content_disposition, re.I)
+        if star:
+            header = f"attachment; filename*={star.group(1).strip()}"
         msg = email.message.Message()
-        msg["Content-Disposition"] = content_disposition
+        msg["Content-Disposition"] = header
         name = msg.get_filename() or ""
-        try:
-            # requests dekoduje naglowki jako latin-1; Librus wysyla surowe UTF-8.
-            name = name.encode("latin-1").decode("utf-8")
-        except (UnicodeDecodeError, UnicodeEncodeError):
-            pass
-    name = name.replace("\\", "/").rsplit("/", 1)[-1]
-    name = re.sub(r"[\x00-\x1f\x7f]", "", name)
+        if not star:
+            try:
+                # requests dekoduje naglowki jako latin-1; Librus wysyla surowe UTF-8.
+                name = name.encode("latin-1").decode("utf-8")
+            except (UnicodeDecodeError, UnicodeEncodeError):
+                pass
+        if "=?" in name:
+            try:
+                name = str(email.header.make_header(email.header.decode_header(name)))
+            except Exception:  # noqa: BLE001
+                pass
+    name = _strip_cc_cf(name).replace("\\", "/").rsplit("/", 1)[-1]
+    name = name.replace(":", "")
     name = re.sub(r"\.{2,}", ".", name).strip().lstrip(".")
+    if len(name) > _ATTACHMENT_NAME_MAX:
+        stem, ext = os.path.splitext(name)
+        ext = ext[:20]
+        name = stem[: _ATTACHMENT_NAME_MAX - len(ext)] + ext
     return name or path.rsplit("/", 1)[-1] or "attachment"
 
 
@@ -1542,7 +1623,9 @@ class LibrusApiClient:
         return await self._with_retry("grades", _work)
 
     async def async_get_messages(
-        self, known_hrefs: frozenset[str] | None = None
+        self,
+        known_hrefs: frozenset[str] | None = None,
+        unread_hrefs: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]] | None:
         """Get inbox message headers from Librus (delta fetch).
 
@@ -1556,6 +1639,7 @@ class LibrusApiClient:
         def _work(client: Client) -> list[dict[str, Any]]:
             max_page = get_max_page_number(client)
             messages: list[dict[str, Any]] = []
+            boundary_seen = False
             for page in range(max_page + 1):
                 page_msgs = get_received(client, page)
                 if not page_msgs:
@@ -1572,8 +1656,14 @@ class LibrusApiClient:
                         "unread": msg.unread,
                         "has_attachment": msg.has_attachment,
                     })
-                if found_known:
-                    break
+                boundary_seen = boundary_seen or found_known
+                if boundary_seen:
+                    # Znane nieprzeczytane, ktore nie wrocily na pobranych
+                    # stronach, mogly zostac przesuniete (albo przeczytane):
+                    # doczytaj kolejne strony, ale nie wiecej niz _MESSAGES_MAX_PAGES.
+                    fetched = {m["href"] for m in messages}
+                    if not (unread_hrefs - fetched) or page + 1 >= _MESSAGES_MAX_PAGES:
+                        break
             return messages
 
         return await self._with_retry("messages", _work)
@@ -2149,32 +2239,54 @@ class LibrusApiClient:
             session = client._session
             session.headers = _urls.HEADERS
             session.cookies = client.cookies
+            redirects = 0
+
+            def _checked(url: str) -> str:
+                """Adres do zapytania: http librus.pl -> https, reszta tylko librus.pl."""
+                if url.startswith("http://") and _is_librus_url("https://" + url[7:]):
+                    url = "https://" + url[7:]
+                if not _is_librus_url(url):
+                    raise AttachmentDownloadError("host spoza librus.pl albo zly adres")
+                return url
+
+            def _count_redirect() -> None:
+                nonlocal redirects
+                redirects += 1
+                if redirects > _ATTACHMENT_MAX_REDIRECTS:
+                    raise AttachmentDownloadError("za duzo przekierowan")
+
+            def _send(method: str, url: str, **kwargs: Any) -> Any:
+                return getattr(session, method)(
+                    _checked(url), proxies=client.proxy, allow_redirects=False,
+                    stream=True, **kwargs,
+                )
 
             def _request(method: str, url: str, **kwargs: Any) -> Any:
-                """Zapytanie z recznym sledzeniem przekierowan (<= 3, tylko librus.pl)."""
-                response = None
-                for _hop in range(_ATTACHMENT_MAX_REDIRECTS + 1):
-                    if not _is_librus_url(url):
-                        raise AttachmentDownloadError("host spoza librus.pl")
-                    response = getattr(session, method)(
-                        url, proxies=client.proxy, allow_redirects=False, **kwargs
-                    )
-                    if response.status_code not in _REDIRECT_CODES:
-                        return response
+                """Zapytanie z recznym sledzeniem przekierowan (wspolny budzet)."""
+                while True:
+                    response = _send(method, url, **kwargs)
                     location = response.headers.get("Location", "")
-                    if not location:
+                    if response.status_code not in _REDIRECT_CODES or not location:
                         return response
+                    _count_redirect()
                     url = urljoin(url, location)
-                    method, kwargs = "get", {}
-                raise AttachmentDownloadError("za duzo przekierowan")
+                    if response.status_code not in _KEEP_METHOD_CODES:
+                        method, kwargs = "get", {}
+
+            def _is_login(location: str) -> bool:
+                low = location.lower()
+                return any(h in low for h in _LOGIN_HINTS)
 
             # Librus zwraca 302 do CSTryToDownload — sprawdzamy go sami.
-            response = session.get(full_url, proxies=client.proxy, allow_redirects=False)
+            response = _send("get", full_url)
 
             if response.status_code in _REDIRECT_CODES:
+                direct = False
+                _count_redirect()
                 location = urljoin(full_url, response.headers.get("Location", ""))
-                if not _is_librus_url(location):
-                    raise AttachmentDownloadError("host spoza librus.pl")
+                if _is_login(location):
+                    raise TokenError("Sesja wygasla: przekierowanie na logowanie")
+                location = _checked(location)
 
                 if "CSTryToDownload" in location or "singleUseKey" in location:
                     parsed = urlparse(location)
@@ -2209,19 +2321,17 @@ class LibrusApiClient:
                     response = _request("get", location.rstrip("/") + "/get")
                 else:
                     response = _request("get", location)
-            elif response.status_code != 200:
-                response = _request("get", full_url)
+            else:
+                direct = True
 
-            content_type = (
-                response.headers.get("Content-Type", "application/octet-stream")
-                .split(";")[0]
-                .strip()
-            )
-            body = response.content
-            if content_type.lower() == "text/html" or body.lstrip()[:15].lower().startswith(
-                (b"<html", b"<!doctype")
+            body, content_type = _read_attachment_body(response)
+            if (
+                content_type.lower() == "text/html"
+                and body.lstrip()[:15].lower().startswith(_HTML_PREFIXES)
             ):
-                # Strona logowania albo bledu zamiast pliku.
+                if direct:
+                    # Synergia oddala strone zamiast pliku: wygasla sesja.
+                    raise TokenError("Sesja wygasla: HTML zamiast zalacznika")
                 raise AttachmentDownloadError("odpowiedz HTML zamiast pliku")
 
             filename = _attachment_filename(

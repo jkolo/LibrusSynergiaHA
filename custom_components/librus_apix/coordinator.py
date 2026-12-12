@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 import hashlib
+import re
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
@@ -317,20 +318,42 @@ def _timetable_changes(timetable: list[dict] | None) -> dict[tuple, dict]:
 _is_recent = is_recent
 
 
+_MESSAGE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
 def _merge_messages(
     previous: list[dict[str, Any]], fresh: list[dict[str, Any]] | None
 ) -> list[dict[str, Any]]:
     """Scal wiadomosci z delta-fetchu z poprzednimi po `href`.
 
     Swieze wartosci (np. `unread`) wygrywaja; pola tylko lokalne ze starego
-    wpisu zostaja. Kolejnosc: swieze (jak na stronach Librusa), potem reszta
-    historii.
+    wpisu zostaja; duplikaty swiezych (pierwsze wystapienie) sa usuwane.
+    Wpisy z historii, ktorych nie ma w swiezych, a ktore sa NOWSZE od
+    najstarszej pobranej wiadomosci (data scisle wieksza), zostaly usuniete
+    w Librusie i wypadaja. Kolejnosc: swieze, potem reszta historii.
     """
-    fresh = fresh or []
+    unique: dict[Any, dict[str, Any]] = {}
+    for m in fresh or []:
+        unique.setdefault(m.get("href"), m)
+    fresh_list = list(unique.values())
     old_by_href = {m.get("href"): m for m in previous}
-    fresh_hrefs = {m.get("href") for m in fresh}
-    merged = [{**old_by_href.get(m.get("href"), {}), **m} for m in fresh]
-    return merged + [m for m in previous if m.get("href") not in fresh_hrefs]
+    merged = [{**old_by_href.get(m.get("href"), {}), **m} for m in fresh_list]
+
+    dates = [
+        str(m.get("date", "")) for m in fresh_list
+        if _MESSAGE_DATE_RE.match(str(m.get("date", "")))
+    ]
+    oldest = min(dates) if dates else None
+
+    def _deleted(m: dict[str, Any]) -> bool:
+        date = str(m.get("date", ""))
+        return (
+            oldest is not None
+            and bool(_MESSAGE_DATE_RE.match(date))
+            and date > oldest
+        )
+
+    return merged + [m for m in previous if m.get("href") not in unique and not _deleted(m)]
 
 
 def _add_seen(items: dict[Any, None], key: Any) -> None:
@@ -704,7 +727,12 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         m.get("href")
                         for m in (self.data or {}).get("messages", [])
                         if m.get("href")
-                    )
+                    ),
+                    unread_hrefs=frozenset(
+                        m.get("href")
+                        for m in (self.data or {}).get("messages", [])
+                        if m.get("href") and m.get("unread")
+                    ),
                 ),
                 # Fetch the full schedule once: sensor.zapowiedzi uses only
                 # exam events, calendar.terminarz uses everything.

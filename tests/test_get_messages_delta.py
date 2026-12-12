@@ -301,3 +301,42 @@ async def test_known_message_returns_fresh_unread(hass, client):
     with p_max, p_recv:
         result = await client.async_get_messages(known_hrefs=frozenset(["known_x"]))
     assert result[0]["unread"] is False
+
+
+async def test_pages_past_boundary_until_cached_unread_seen(hass, client):
+    """Cached unread message pushed to page 2 is re-fetched, paging capped."""
+    pages = [_make_page([f"p{p}_{m}" for m in range(2)]) for p in range(8)]
+    known = frozenset(h.href for pg in pages[1:] for h in pg)
+    mock_received = MagicMock(side_effect=pages)
+    p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=7)
+    p_recv = patch("custom_components.librus_apix.get_received", mock_received)
+    with p_max, p_recv:
+        result = await client.async_get_messages(
+            known_hrefs=known, unread_hrefs=frozenset(["p2_1"])
+        )
+    # page 0 has no known message? p0 is new; page 1 is the boundary; unread on page 2
+    assert mock_received.call_count == 3
+    assert "p2_1" in _hrefs(result)
+
+
+async def test_paging_past_boundary_is_capped(hass, client):
+    pages = [_make_page([f"p{p}_0"]) for p in range(20)]
+    known = frozenset(h.href for pg in pages for h in pg)
+    mock_received = MagicMock(side_effect=pages)
+    p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=19)
+    p_recv = patch("custom_components.librus_apix.get_received", mock_received)
+    with p_max, p_recv:
+        await client.async_get_messages(
+            known_hrefs=known, unread_hrefs=frozenset(["gone_from_all_pages"])
+        )
+    assert mock_received.call_count == 5
+
+
+async def test_no_extra_paging_without_cached_unread(hass, client):
+    pages = [_make_page(["a", "known"]), _make_page(["b"])]
+    mock_received = MagicMock(side_effect=pages)
+    p_max = patch("custom_components.librus_apix.get_max_page_number", return_value=1)
+    p_recv = patch("custom_components.librus_apix.get_received", mock_received)
+    with p_max, p_recv:
+        await client.async_get_messages(known_hrefs=frozenset(["known"]), unread_hrefs=frozenset())
+    assert mock_received.call_count == 1
