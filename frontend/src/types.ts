@@ -102,6 +102,8 @@ export interface HassScheduleEvent {
   teacher: string;
   hour: string;
   lesson_number: number | string | null;
+  /** exam, quiz, class_test, assessment, essay_test, test, day_off, teacher_absence,
+   *  cancelled, substitution, lesson_shift, trip, parent_meeting, reading, other. */
   event_type: string;
   is_exam: boolean;
   is_day_off: boolean;
