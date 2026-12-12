@@ -80,7 +80,7 @@ student_info, grades, grades_by_subject, messages,
 upcoming_exams (schedule filtrowany is_exam — dla next_exam/new_exam),
 schedule (pełny terminarz: event_type, is_exam, is_day_off, description, teacher, weekday, details),
 timetable, attendance, attendance_frequency, attendance_by_subject,
-announcements, homework (30 dni, due_date ISO), notes (uwagi z gateway API, od najnowszej), behavior (zachowanie, {} gdy szkoła nie pokazuje), lesson_topics (zrealizowane lekcje 7 dni, od najnowszej), current_semester
+announcements, homework (30 dni, due_date ISO), notes (uwagi z gateway API, od najnowszej), behavior (zachowanie, {} gdy szkoła nie pokazuje), librus_averages (średnie policzone przez Librus: `{przedmiot: {"1"|"2"|"0": float|None}}`, klucze tekstowe jak po zapisie JSON), lesson_topics (zrealizowane lekcje 7 dni, od najnowszej), current_semester
 ```
 
 Atrybuty sensorów muszą zmieścić się w **16 KB** (limit recordera) — listy wystawiaj w widoku kompaktowym, a dla dużych list przycinaj z flagą (wzór: `_attrs_schedule` → `events_truncated`). Pełne dane trzymaj w kalendarzu.
@@ -116,7 +116,15 @@ Librus ma okresowe przerwy (zwykle raz dziennie). Wzorzec:
 
 ### Parsowanie ocen do średniej
 
-`_grade_average()` w `sensor.py`: bazowa cyfra + `+` daje `+0.5`, `-` daje `-0.25`. Średnia ważona tylko tam, gdzie Librus podaje dane: `counts is False` lub `weight == 0` → pomijana, `weight is None` → waga 1, oceny z `corrected_by` pomijane. Brak linii „Licz do średniej”/„Waga” w dymku = `None` (nie `False`/`0` jak w `librus-apix`) — dla szkół bez wag wychodzi zwykła średnia. Sensory średnich (`LibrusSredniaOcenSensor`, `LibrusSredniaPrzedmiotuSensor`) mają `state_class = MEASUREMENT` — HA automatycznie rysuje wykres historyczny.
+Wartość oceny czyta jeden parser: `grade_values.parse_grade_value(grade, desc=None) -> (skala, procent)`. Skala 1–6: `+` dodaje `0.5`, `-` odejmuje `0.25`, znak może stać przed cyfrą (`+5`) lub po niej (`5+`); `0`, `np`, `T` itp. → `None`. Procent: `95%`, `14/20`, liczba całkowita > 6 albo ocena punktowa (`type == "points"` z policzonym `percent`; `desc` to wpis oceny jako słownik). Z parsera korzystają pole `value`/`percent` w `async_get_grades` i średnie. `_grade_average()` w `sensor.py` liczy **tylko skalę 1–6**, `_grade_average_percent()` (atrybut `average_percent`) tylko wyniki procentowe/punktowe — nie mieszamy jednostek w jednym stanie z `state_class = MEASUREMENT` (przedmiot z samymi ocenami punktowymi ma więc stan `None`, a procent w `average_percent`). Średnia ważona tylko tam, gdzie Librus podaje dane: `counts is False` lub `weight == 0` → pomijana, `weight is None` → waga 1, oceny z `corrected_by` pomijane. Brak linii „Licz do średniej”/„Waga” w dymku = `None` (nie `False`/`0` jak w `librus-apix`) — dla szkół bez wag wychodzi zwykła średnia. Sensory średnich (`LibrusSredniaOcenSensor`, `LibrusSredniaPrzedmiotuSensor`) mają `state_class = MEASUREMENT` — HA automatycznie rysuje wykres historyczny.
+
+`librus-apix` skleja linie tooltipu (`.replace("<br/>", "")`), więc `desc` wygląda jak „Licz do średniej: takWaga: 2” — `_COUNTS_RE` łapie `tak|nie`, a `_parse_descriptive_desc` dzieli po znanych kluczach (`_DESC_KEYS`; klucz po spacji to zwykły tekst, „Komentarz” bierze resztę). `_grade_description_text` daje `description_text`: „Treść oceny” (nowy schemat ocen opisowych: `Obszar`/`Treść oceny`) albo druga linia „Ocena:” (T/np); w atrybutach przycięte do 200 znaków. Oceny opisowe pokazujemy dla każdego niepustego symbolu (W/Z/N/OO → `value=None`); kategoria = `Kategoria` | `Obszar` | `Obszar oceniania` | `Umiejętność`.
+
+**Oceny punktowe** (sekcja „Oceny punktowe”, wiersze z `img#przedmioty_OP_*`) pomija `get_grades`. `_parse_point_grades` czyta je z HTML-a `pages[-1]` zapamiętanego już dla zachowania (bez nowego zapytania); `max_points` i `percent` z zakresu w kategorii „(0-100)”. `_merge_point_grades` łączy z ocenami z biblioteki po `(przedmiot, data ISO, ocena)` — wygrywa wersja punktowa, po jednej na każdą ocenę punktową. Dodanie takich wpisów wymagało podbicia `SEEN_SCHEMA` (pierwsze pobranie po aktualizacji tylko zapamiętuje).
+
+**Średnie Librusa**: `get_grades` zwraca `_avg` (Gpa per przedmiot i okres 1/2/0); `_librus_averages` zamienia je na `librus_averages` („-” i 0,0 → `None`) i odkłada w buforze klienta, który koordynator odbiera `async_get_librus_averages()` po pętli fetcherów (jak `_behavior`; `None` → cache). Atrybut `librus_average` sensorów przedmiotu bierze okres z `current_semester`; stan sensora zostaje nasz.
+
+`grade_corrections.link_grade_corrections`: przy kilku pasujących kandydatach do „Poprawa oceny” rozstrzyga sąsiedztwo — `librus-apix` dokleja grupy `[ocena, poprawa]` z nawiasów po zwykłych ocenach, więc oryginał to kandydat tuż przed poprawą; bez takiego sąsiada oryginału nie zgadujemy.
 
 ### Sensory tworzone dynamicznie
 
