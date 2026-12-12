@@ -159,23 +159,99 @@ def test_bad_times_ignored():
     assert next_lesson_view(tt, _at("2026-10-02T07:00:00"))["state"] is None
 
 
+@pytest.mark.parametrize(
+    ("text", "room"),
+    [
+        ("Nowak Jan s. 12", "12"),
+        ("Jan Salamon s. 12", "12"),
+        ("Ewa Salach", None),
+        ("S. Nowak s. 12", "12"),
+        ("S. Nowak", None),
+        ("Anna Nowak s. sala gimnastyczna", "gimnastyczna"),
+        ("Jan Kowalski s31", "31"),
+        ("Jan Kowalski sala 5", "5"),
+        ("Nowak Jan s. 12 / Kowalski Piotr s. 14", "12 / 14"),
+        ("Nowak Jan s. 12 / Kowalski Piotr", "12"),
+        ("Nowak Jan s. 12 / Kowalski Piotr s. 12", "12"),
+        ("", None),
+    ],
+)
+def test_room_extraction(text, room):
+    tt = [_lesson("2026-10-02", 1, "08:00", "08:45", teacher_and_classroom=text)]
+    view = next_lesson_view(tt, _at("2026-10-02T07:00:00"))
+    assert view["room"] == room
+
+
+def test_winter_time_offset():
+    tt = [_lesson("2026-12-02", 1, "08:00", "08:45")]
+    view = next_lesson_view(tt, _at("2026-12-02T07:00:00"))
+    assert view["starts_at"] == "2026-12-02T08:00:00+01:00"
+
+
+def test_polish_wall_clock_with_utc_ha_timezone():
+    dt_util.set_default_time_zone(dt_util.get_time_zone("UTC"))
+    tt = [_lesson("2026-10-02", 1, "08:00", "08:45")]
+    now = datetime.fromisoformat("2026-10-02T05:00:00+00:00")
+    view = next_lesson_view(tt, now)
+    # 08:00 w Warszawie (CEST) = 06:00 UTC.
+    assert view["starts_at"] == "2026-10-02T06:00:00+00:00"
+    assert next_boundary(tt, now) == datetime.fromisoformat("2026-10-02T06:00:00+00:00")
+
+
+def test_days_ahead():
+    now = _at("2026-10-02T07:00:00")
+    assert plan_day_view(TT, now, offset=0)["days_ahead"] == 0
+    assert plan_day_view(TT, now, offset=1)["days_ahead"] == 3
+    after = _at("2026-10-02T15:00:00")
+    assert plan_day_view(TT, after, offset=0)["days_ahead"] == 3
+    assert next_lesson_view(TT, now)["days_ahead"] == 0
+    assert next_lesson_view(TT, after)["days_ahead"] == 3
+    assert plan_day_view([], now, offset=0)["days_ahead"] is None
+    assert next_lesson_view([], now)["days_ahead"] is None
+
+
+def test_unparseable_times_listed_but_not_counted():
+    tt = [
+        _lesson("2026-10-02", 1, "", "", "Bez godzin"),
+        _lesson("2026-10-02", 2, "08:55", "09:40", "Matematyka"),
+    ]
+    view = plan_day_view(tt, _at("2026-10-02T07:00:00"), offset=0)
+    assert view["state"] == 1
+    assert [l["subject"] for l in view["lessons"]] == ["Matematyka", "Bez godzin"]
+    assert view["lessons"][1]["time_from"] in (None, "")
+    # Dzien tylko z lekcjami bez godzin nie jest dniem z lekcjami.
+    only = [_lesson("2026-10-02", 1, "", "")]
+    assert plan_day_view(only, _at("2026-10-02T07:00:00"), offset=0)["state"] is None
+
+
 # ---------------------------------------------------------------------------
 # Encje (start z cache, bez odswiezenia) i timer na granicy lekcji
 # ---------------------------------------------------------------------------
 
-from unittest.mock import AsyncMock, patch  # noqa: E402
+from unittest.mock import AsyncMock, MagicMock, patch  # noqa: E402
 
 from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.helpers import entity_registry as er  # noqa: E402
-from pytest_homeassistant_custom_component.common import (  # noqa: E402
-    async_fire_time_changed,
-)
 
-from custom_components.librus_apix.const import DOMAIN  # noqa: E402
 from custom_components.librus_apix._data_store import LibrusCache  # noqa: E402
+from custom_components.librus_apix.const import DOMAIN  # noqa: E402
+
+TRACK = "custom_components.librus_apix.sensor.async_track_point_in_time"
 
 
-async def _setup(hass, entry, client, set_now, now_iso, timetable=TT):
+class _Timers:
+    """Podmiana `async_track_point_in_time`: zapisuje punkty i callbacki."""
+
+    def __init__(self):
+        self.calls = []  # (point, callback, unsub)
+
+    def __call__(self, hass, action, point):
+        unsub = MagicMock()
+        self.calls.append((point, action, unsub))
+        return unsub
+
+
+async def _setup(hass, entry, set_now, now_iso, timers, timetable=TT):
     set_now(now_iso)
     cached = {
         "student_info": None, "grades": [], "messages": [], "grades_by_subject": {},
@@ -183,7 +259,7 @@ async def _setup(hass, entry, client, set_now, now_iso, timetable=TT):
         "attendance": [], "attendance_frequency": {}, "attendance_by_subject": {},
         "announcements": [], "current_semester": 1,
     }
-    with patch(
+    with patch(TRACK, timers), patch(
         "custom_components.librus_apix.LibrusDataStore", autospec=True
     ) as store_cls, patch(
         "custom_components.librus_apix.coordinator.LibrusDataUpdateCoordinator._scheduled_refresh",
@@ -209,47 +285,76 @@ async def _setup(hass, entry, client, set_now, now_iso, timetable=TT):
     return state
 
 
-async def test_entities_from_cache_start(
+async def test_entities_from_cache_start_arm_boundary(
     hass: HomeAssistant, mock_config_entry, mock_librus_client, set_now
 ):
+    timers = _Timers()
     state = await _setup(
-        hass, mock_config_entry, mock_librus_client, set_now, "2026-10-02T08:10:00"
+        hass, mock_config_entry, set_now, "2026-10-02T08:10:00", timers
     )
     assert state("plan_dzis").state == "2"
     assert state("plan_dzis").attributes["date"] == "2026-10-02"
+    assert state("plan_dzis").attributes["days_ahead"] == 0
     assert len(state("plan_dzis").attributes["lessons"]) == 2
     assert state("plan_jutro").attributes["date"] == "2026-10-05"
     nxt = state("nastepna_lekcja")
     assert nxt.state == "Polski" and nxt.attributes["in_progress"] is True
+    # 3 sensory, kazdy uzbrojony na koniec trwajacej lekcji, bez petli.
+    assert len(timers.calls) == 3
+    assert {c[0] for c in timers.calls} == {_at("2026-10-02T08:45:00")}
 
 
-async def test_next_lesson_switches_at_boundary(
+async def test_timer_callback_switches_state_and_rearms(
     hass: HomeAssistant, mock_config_entry, mock_librus_client, set_now
 ):
+    timers = _Timers()
     state = await _setup(
-        hass, mock_config_entry, mock_librus_client, set_now, "2026-10-02T08:10:00"
+        hass, mock_config_entry, set_now, "2026-10-02T08:10:00", timers
     )
-    assert state("nastepna_lekcja").state == "Polski"
+    armed = list(timers.calls)
     set_now("2026-10-02T08:45:00")
-    async_fire_time_changed(hass, _at("2026-10-02T08:45:00"))
-    await hass.async_block_till_done()
+    with patch(TRACK, timers):
+        for point, callback_, _ in armed:
+            callback_(point)
+        await hass.async_block_till_done()
     nxt = state("nastepna_lekcja")
     assert nxt.state == "Matematyka" and nxt.attributes["in_progress"] is False
-    # Po ostatniej lekcji dnia "dzis" przechodzi na poniedzialek.
-    set_now("2026-10-02T09:40:00")
-    async_fire_time_changed(hass, _at("2026-10-02T09:40:00"))
-    await hass.async_block_till_done()
+    # Kazdy sensor przeplanowal sie raz, na poczatek nastepnej lekcji.
+    assert len(timers.calls) == 6
+    assert {c[0] for c in timers.calls[3:]} == {_at("2026-10-02T08:55:00")}
+
+    for moment, count in (("2026-10-02T08:55:00", 9), ("2026-10-02T09:40:00", 12)):
+        set_now(moment)
+        with patch(TRACK, timers):
+            for point, callback_, _ in list(timers.calls[-3:]):
+                callback_(point)
+            await hass.async_block_till_done()
+        assert len(timers.calls) == count
     assert state("plan_dzis").attributes["date"] == "2026-10-05"
     assert state("nastepna_lekcja").state == "Historia"
+
+
+async def test_coordinator_update_reschedules_and_cancels_previous(
+    hass: HomeAssistant, mock_config_entry, mock_librus_client, set_now
+):
+    timers = _Timers()
+    await _setup(hass, mock_config_entry, set_now, "2026-10-02T08:10:00", timers)
+    coordinator = mock_config_entry.runtime_data.coordinator
+    before = len(timers.calls)
+    with patch(TRACK, timers):
+        coordinator.async_update_listeners()
+        await hass.async_block_till_done()
+    assert len(timers.calls) == before + 3
+    for _, _, unsub in timers.calls[:3]:
+        unsub.assert_called_once()
 
 
 async def test_unload_cancels_timer(
     hass: HomeAssistant, mock_config_entry, mock_librus_client, set_now
 ):
-    await _setup(
-        hass, mock_config_entry, mock_librus_client, set_now, "2026-10-02T08:10:00"
-    )
+    timers = _Timers()
+    await _setup(hass, mock_config_entry, set_now, "2026-10-02T08:10:00", timers)
     assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
     await hass.async_block_till_done()
-    async_fire_time_changed(hass, _at("2026-10-02T08:45:00"))
-    await hass.async_block_till_done()
+    for _, _, unsub in timers.calls:
+        unsub.assert_called_once()

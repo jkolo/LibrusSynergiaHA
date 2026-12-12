@@ -1060,7 +1060,8 @@ class LibrusPlanSensor(LibrusBaseEntity, SensorEntity):
 
     Bez ticku co minute: timer (`async_track_point_in_time`) na najblizszy
     poczatek/koniec lekcji, przeplanowany po odpaleniu i po kazdej aktualizacji
-    koordynatora (tez po ticku polnocy). Dane sa liczone z lokalnego cache.
+    koordynatora (tez po ticku polnocy). Dane sa liczone z lokalnego cache,
+    raz na zapis stanu (`_view`).
     """
 
     _key: str
@@ -1073,9 +1074,25 @@ class LibrusPlanSensor(LibrusBaseEntity, SensorEntity):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_{self._key}"
         self._unsub_boundary: CALLBACK_TYPE | None = None
+        self._view: dict[str, Any] = {}
 
     def _timetable(self) -> list[dict[str, Any]]:
         return self._data().get("timetable") or []
+
+    def _compute_view(self, now: datetime) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @callback
+    def _refresh(self) -> None:
+        """Przelicz widok i uzbroj timer; wolane tuz przed zapisem stanu."""
+        now = dt_util.now()
+        self._view = self._compute_view(now)
+        self._cancel_boundary()
+        point = next_boundary(self._timetable(), now)
+        if point is not None:
+            self._unsub_boundary = async_track_point_in_time(
+                self.hass, self._boundary_reached, point
+            )
 
     @callback
     def _cancel_boundary(self) -> None:
@@ -1084,28 +1101,19 @@ class LibrusPlanSensor(LibrusBaseEntity, SensorEntity):
             self._unsub_boundary = None
 
     @callback
-    def _schedule_boundary(self) -> None:
-        self._cancel_boundary()
-        point = next_boundary(self._timetable(), dt_util.now())
-        if point is not None:
-            self._unsub_boundary = async_track_point_in_time(
-                self.hass, self._boundary_reached, point
-            )
-
-    @callback
     def _boundary_reached(self, _now: datetime) -> None:
         self._unsub_boundary = None
+        self._refresh()
         self.async_write_ha_state()
-        self._schedule_boundary()
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self._schedule_boundary()
+        self._refresh()
         self.async_on_remove(self._cancel_boundary)
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._schedule_boundary()
+        self._refresh()
         super()._handle_coordinator_update()
 
 
@@ -1113,7 +1121,8 @@ class LibrusPlanDaySensor(LibrusPlanSensor):
     """Plan "dzis" (offset 0) albo "jutro" (offset 1).
 
     Stan = liczba lekcji, ktore sie odbywaja (bez odwolanych i dni wolnych);
-    None, gdy pobrany plan nie obejmuje takiego dnia.
+    None, gdy pobrany plan nie obejmuje takiego dnia. `days_ahead` = ile dni
+    od dzis (0 = dzis), bo "dzis" po ostatniej lekcji pokazuje dzien nastepny.
     """
 
     def __init__(
@@ -1132,17 +1141,20 @@ class LibrusPlanDaySensor(LibrusPlanSensor):
         self._attr_icon = icon
         super().__init__(coordinator, config_entry)
 
-    def _view(self) -> dict[str, Any]:
-        return plan_day_view(self._timetable(), dt_util.now(), offset=self._offset)
+    def _compute_view(self, now: datetime) -> dict[str, Any]:
+        return plan_day_view(self._timetable(), now, offset=self._offset)
 
     @property
     def native_value(self) -> StateType:
-        return self._view()["state"]
+        return self._view.get("state")
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        view = self._view()
-        return {"date": view["date"], "lessons": view["lessons"]}
+        return {
+            "date": self._view.get("date"),
+            "days_ahead": self._view.get("days_ahead"),
+            "lessons": self._view.get("lessons", []),
+        }
 
 
 class LibrusNextLessonSensor(LibrusPlanSensor):
@@ -1152,14 +1164,16 @@ class LibrusNextLessonSensor(LibrusPlanSensor):
     _attr_translation_key = "next_lesson"
     _attr_icon = "mdi:clock-outline"
 
+    def _compute_view(self, now: datetime) -> dict[str, Any]:
+        return next_lesson_view(self._timetable(), now)
+
     @property
     def native_value(self) -> StateType:
-        return next_lesson_view(self._timetable(), dt_util.now())["state"]
+        return self._view.get("state")
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        view = next_lesson_view(self._timetable(), dt_util.now())
-        return {k: v for k, v in view.items() if k != "state"}
+        return {k: v for k, v in self._view.items() if k != "state"}
 
 
 # ---------------------------------------------------------------------------

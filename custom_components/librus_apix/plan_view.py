@@ -13,12 +13,16 @@ import re
 from datetime import date, datetime
 from typing import Any
 
-from homeassistant.util import dt as dt_util
-
 from .lesson_tags import TAG_CANCELLED, TAG_DAY_OFF, lesson_tag
+from .time_utils import SCHOOL_TZ, school_datetime
 
 TOPIC_MAX = 100
-_ROOM_RE = re.compile(r"(?:\bs\.|\bsala)\s*([\w/.\-]+)", re.IGNORECASE)
+# Sala w `teacher_and_classroom`: "Nowak Jan s. 12", "Kowalski s31", "... sala 5".
+# Tylko male "s." (inicjal "S." i nazwiska typu "Salamon" nie pasuja); grupy
+# rozdzielone " / ", w kazdej czesci liczy sie ostatni zapis sali.
+_ROOM_DOT_RE = re.compile(r"(?:^|\s)s\.\s*(?:sala\s+)?(\S+)")
+_ROOM_S_RE = re.compile(r"(?:^|\s)s(\d+)(?!\w)")
+_ROOM_SALA_RE = re.compile(r"(?:^|\s)sala\s+(\S+)")
 
 
 def _tag(period: dict[str, Any]) -> tuple[str, str] | None:
@@ -41,16 +45,19 @@ def _bounds(period: dict[str, Any]) -> tuple[datetime, datetime] | None:
         end = datetime.strptime(period.get("time_to") or "", "%H:%M").time()
     except ValueError:
         return None
-    tz = dt_util.DEFAULT_TIME_ZONE
-    return (
-        datetime.combine(day, start, tzinfo=tz),
-        datetime.combine(day, end, tzinfo=tz),
-    )
+    return school_datetime(day, start), school_datetime(day, end)
 
 
 def _room(period: dict[str, Any]) -> str | None:
-    match = _ROOM_RE.search(period.get("teacher_and_classroom") or "")
-    return match.group(1) if match else None
+    rooms: list[str] = []
+    for part in (period.get("teacher_and_classroom") or "").split(" / "):
+        for regex in (_ROOM_DOT_RE, _ROOM_S_RE, _ROOM_SALA_RE):
+            found = regex.findall(part)
+            if found:
+                if found[-1] not in rooms:
+                    rooms.append(found[-1])
+                break
+    return " / ".join(rooms) or None
 
 
 def _short(text: str | None) -> str | None:
@@ -73,10 +80,11 @@ def _held_slots(
 
 def _lesson_view(period: dict[str, Any]) -> dict[str, Any]:
     tag = _tag(period)
+    parsed = _bounds(period) is not None
     return {
         "number": period.get("lesson_number"),
-        "time_from": period.get("time_from"),
-        "time_to": period.get("time_to"),
+        "time_from": period.get("time_from") if parsed else None,
+        "time_to": period.get("time_to") if parsed else None,
         "subject": period.get("subject"),
         "room": _room(period),
         "tag": tag[0] if tag else None,
@@ -102,21 +110,26 @@ def plan_day_view(
         day = period["date"]
         if day not in last_end or end > last_end[day]:
             last_end[day] = end
-    today_iso = now.date().isoformat()
+    today = now.astimezone(SCHOOL_TZ).date()
+    today_iso = today.isoformat()
     days = sorted(
         d for d, end in last_end.items()
         if d > today_iso or (d == today_iso and end > now)
     )
     if offset >= len(days):
-        return {"state": None, "date": None, "lessons": []}
+        return {"state": None, "date": None, "days_ahead": None, "lessons": []}
     day = days[offset]
-    periods = sorted(
-        (p for p in timetable or [] if p.get("date") == day and _bounds(p)),
-        key=lambda p: (_bounds(p)[0], p.get("lesson_number") or 0),
-    )
+    periods = [p for p in timetable or [] if p.get("date") == day]
+    # Lekcje bez poprawnych godzin zostaja na liscie (na koncu), ale sie nie licza.
+    periods.sort(key=lambda p: (
+        _bounds(p) is None,
+        _bounds(p)[0] if _bounds(p) else now,
+        p.get("lesson_number") or 0,
+    ))
     return {
-        "state": sum(1 for p in periods if _held(p)),
+        "state": sum(1 for p in periods if _held(p) and _bounds(p)),
         "date": day,
+        "days_ahead": (date.fromisoformat(day) - today).days,
         "lessons": [_lesson_view(p) for p in periods],
     }
 
@@ -137,11 +150,14 @@ def next_lesson_view(
             "in_progress": start <= now < end,
             "lesson_number": period.get("lesson_number"),
             "date": period.get("date"),
+            "days_ahead": (
+                date.fromisoformat(period["date"]) - now.astimezone(SCHOOL_TZ).date()
+            ).days,
             "tag": tag[0] if tag else None,
         }
     return {
         "state": None, "starts_at": None, "ends_at": None, "room": None,
-        "in_progress": False, "lesson_number": None, "date": None, "tag": None,
+        "in_progress": False, "lesson_number": None, "date": None, "days_ahead": None, "tag": None,
     }
 
 

@@ -30,6 +30,15 @@ from custom_components.librus_apix.calendar import (
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _warsaw_tz():
+    """Godziny z Librusa to czas polski; HA w testach domyslnie ma UTC."""
+    previous = dt_util.DEFAULT_TIME_ZONE
+    dt_util.set_default_time_zone(dt_util.get_time_zone("Europe/Warsaw"))
+    yield
+    dt_util.set_default_time_zone(previous)
+
+
 def test_attendance_to_event_unjustified_absence_has_nieobecnosc_tag():
     raw = {
         "symbol": "nb",
@@ -655,3 +664,11 @@ async def test_calendar_returns_all_day_event_overlapping_window(hass: HomeAssis
     assert await cal.async_get_events(
         hass, datetime(2026, 10, 6, 0, 0, tzinfo=tz), datetime(2026, 10, 7, 0, 0, tzinfo=tz)
     ) == []
+
+
+def test_lesson_hours_are_polish_wall_clock_with_utc_ha_timezone():
+    dt_util.set_default_time_zone(dt_util.get_time_zone("UTC"))
+    event = _lesson_to_calendar_event(_lesson_row("2026-12-02", "08:00", "08:45", nr=1))
+    assert event.start.isoformat() == "2026-12-02T07:00:00+00:00"  # CET = UTC+1
+    event = _lesson_to_calendar_event(_lesson_row("2026-10-02", "08:00", "08:45", nr=1))
+    assert event.start.isoformat() == "2026-10-02T06:00:00+00:00"  # CEST = UTC+2
