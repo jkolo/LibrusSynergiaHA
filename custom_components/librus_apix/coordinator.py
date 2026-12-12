@@ -43,6 +43,7 @@ from .const import (
     SCAN_INTERVAL,
 )
 from .grade_corrections import link_grade_corrections
+from .lesson_tags import TAG_KINDS, lesson_tag
 from .time_utils import days_until, schedule_months_ahead, today as _today
 from .humanize import (
     is_school_day,
@@ -105,6 +106,7 @@ EVENT_KEY_NEW_HOMEWORK = "new_homework"
 EVENT_KEY_NEW_SCHEDULE_EVENT = "new_schedule_event"
 EVENT_KEY_NEW_NOTE = "new_note"
 EVENT_KEY_NEW_BEHAVIOR_ENTRY = "new_behavior_entry"
+EVENT_KEY_NEW_TIMETABLE_CHANGE = "new_timetable_change"
 EVENT_KEYS = (
     EVENT_KEY_NEW_MESSAGE,
     EVENT_KEY_NEW_GRADE,
@@ -115,6 +117,7 @@ EVENT_KEYS = (
     EVENT_KEY_NEW_SCHEDULE_EVENT,
     EVENT_KEY_NEW_NOTE,
     EVENT_KEY_NEW_BEHAVIOR_ENTRY,
+    EVENT_KEY_NEW_TIMETABLE_CHANGE,
 )
 
 
@@ -122,7 +125,7 @@ EVENT_KEYS = (
 # i wlasnym stanem "zapamietana" w `_seeded`.
 SEED_DOMAINS = (
     "messages", "grades", "upcoming_exams", "schedule", "announcements",
-    "attendance", "homework", "notes", "behavior",
+    "attendance", "homework", "notes", "behavior", "timetable",
 )
 
 
@@ -263,6 +266,36 @@ def _past_days_off(timetable: list[dict] | None) -> set[str]:
     }
 
 
+def _timetable_changes(timetable: list[dict] | None) -> dict[tuple, dict]:
+    """Zmiany w planie: {klucz: lekcja}, bez powtorzen.
+
+    Klucz (data, numer lekcji, kod tagu) dla zastepstwa/odwolania/przesuniecia,
+    a dzien wolny to jeden klucz (data, "day_off") na dzien (nie na lekcje).
+    Lekcje o tym samym kluczu (np. grupy) licza sie raz.
+    """
+    changes: dict[tuple, dict] = {}
+    for period in timetable or []:
+        tag = lesson_tag(
+            period.get("info") or {},
+            struck=bool(period.get("struck")),
+            day_off=bool(period.get("day_off")),
+        )
+        if tag is None:
+            continue
+        code = tag[0]
+        if code == "WOLNE":
+            key = (period.get("date", ""), "day_off")
+        else:
+            key = (period.get("date", ""), period.get("lesson_number"), code)
+        if key not in changes or (
+            code == "WOLNE"
+            and (period.get("lesson_number") or 99)
+            < (changes[key].get("lesson_number") or 99)
+        ):
+            changes[key] = period
+    return changes
+
+
 def _is_recent(date_str: str) -> bool:
     """Return True if `date_str` parses to today or yesterday."""
     if not date_str:
@@ -336,6 +369,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._seen_schedule_keys: OrderedDict[tuple, None] = OrderedDict()
         self._seen_note_ids: OrderedDict[Any, None] = OrderedDict()
         self._seen_behavior_keys: OrderedDict[tuple, None] = OrderedDict()
+        self._seen_timetable_keys: OrderedDict[tuple, None] = OrderedDict()
         # Dziedziny juz raz poprawnie pobrane i zapamietane (trwale w cache);
         # dopiero potem emituja zdarzenia. `_first_run` tylko pomija jitter.
         self._seeded: set[str] = set()
@@ -461,6 +495,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif domain == "behavior":
             for key in _behavior_keys(data.get("behavior")):
                 _add_lru(self._seen_behavior_keys, key)
+        elif domain == "timetable":
+            for key in _timetable_changes(data.get("timetable")):
+                _add_lru(self._seen_timetable_keys, key)
 
     def restore_from_cache(self, cached: Any) -> None:
         """Start z cache (`LibrusCache`): dane, seen-sety i stan zapamietanych dziedzin."""
@@ -811,6 +848,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ("homework", homework is not None),
                     ("notes", notes is not None),
                     ("behavior", behavior is not None and grades is not None),
+                    # Tylko pelny plan: brakujacy tydzien albo awaryjny parser
+                    # (zmienione klucze) nie moga seedowac ani emitowac.
+                    ("timetable", timetable is not None and "timetable" not in partial),
                 ) if ok
             }
 
@@ -1265,6 +1305,31 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._queue_event(EVENT_KEY_NEW_BEHAVIOR_ENTRY, {
                     "type": "grade", "field": field, "grade": grade,
                 })
+
+    def _emit_timetable(self, timetable: list[dict] | None) -> None:
+        today_iso = _today().isoformat()
+        for key, period in _timetable_changes(timetable).items():
+            if key in self._seen_timetable_keys:
+                continue
+            _add_lru(self._seen_timetable_keys, key)
+            if period.get("date", "") < today_iso:
+                continue  # minione dni planu to kontekst, nie nowosc
+            tag = lesson_tag(
+                period.get("info") or {},
+                struck=bool(period.get("struck")),
+                day_off=bool(period.get("day_off")),
+            )
+            kind = TAG_KINDS[tag[0]]
+            _LOGGER.debug("Timetable change: %s %s", key, kind)
+            day_off = kind == "day_off"
+            self._queue_event(EVENT_KEY_NEW_TIMETABLE_CHANGE, {
+                "date": period.get("date", ""),
+                "lesson_number": None if day_off else period.get("lesson_number"),
+                "subject": "" if day_off else period.get("subject", ""),
+                "time_from": period.get("time_from", ""),
+                "kind": kind,
+                "info": {} if day_off else dict(period.get("info") or {}),
+            })
 
     def _annotate_messages(self, messages: list[dict] | None) -> list[dict]:
         """Mark fresh messages and return the list (in-place tagged copy)."""

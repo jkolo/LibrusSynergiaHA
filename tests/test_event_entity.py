@@ -134,6 +134,7 @@ async def test_event_entities_exist_after_setup(
         "new_grade", "new_message", "new_exam",
         "new_announcement", "new_absence",
         "new_homework", "new_schedule_event", "new_note", "new_behavior_entry",
+        "new_timetable_change",
     )
     registry = er.async_get(hass)
     event_entries = [
@@ -146,7 +147,7 @@ async def test_event_entities_exist_after_setup(
         assert expected_uid in unique_ids, (
             f"event entity z unique_id={expected_uid} powinno istniec po setup"
         )
-    assert len(event_entries) == 9
+    assert len(event_entries) == 10
 
 
 # ---------------------------------------------------------------------------

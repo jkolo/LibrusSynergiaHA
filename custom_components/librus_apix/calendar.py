@@ -13,7 +13,6 @@ Cztery kalendarze per config_entry (per dziecko):
 from __future__ import annotations
 
 import logging
-import unicodedata
 from datetime import date as _date, datetime, time, timedelta
 from typing import Any
 
@@ -24,6 +23,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .entity import LibrusBaseEntity
+from .lesson_tags import lesson_tag
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -175,50 +175,12 @@ def _schedule_event_to_calendar_event(event_dict: dict) -> CalendarEvent | None:
     )
 
 
-# Klucze `info` z planu lekcji Librusa (tekst dymka) -> tag w summary.
-# Kolejnosc = priorytet: dzien wolny > odwolane > przesuniecie > zastepstwo.
-_LESSON_INFO_TAGS = (
-    ("dzien wolny", ("WOLNE", "🏖️")),
-    ("odwolan", ("ODWOLANE", "❌")),
-    ("przesuni", ("PRZESUNIETA", "↔️")),
-    ("zastep", ("ZASTEPSTWO", "🔄")),
-)
-_TAG_DAY_OFF = ("WOLNE", "🏖️")
-_TAG_CANCELLED = ("ODWOLANE", "❌")
 _SWAP_LABELS = (
     ("teacher_swap", "Nauczyciel"),
     ("subject_swap", "Przedmiot"),
     ("classroom_swap", "Sala"),
     ("date_added", "Dodano"),
 )
-
-
-def _fold(text: str) -> str:
-    """Male litery bez polskich znakow (ł -> l nie rozklada sie w NFKD)."""
-    text = text.lower().replace("ł", "l")
-    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
-
-
-def _lesson_tag(
-    info: dict, *, struck: bool = False, day_off: bool = False
-) -> tuple[str, str] | None:
-    """Tag lekcji: dzien wolny > przekreslona/odwolana > przesunieta > zastepstwo.
-
-    `day_off` (dzien wolny z terminarza) i `struck` (lekcja przeniesiona stad,
-    nic w zamian — komorka tylko z przekreslonym wpisem) wygrywaja z tekstem
-    dymka: przekreslona komorka ma tez klucz "przesuniecie", a to odwolanie.
-    """
-    if day_off:
-        return _TAG_DAY_OFF
-    keys = [_fold(str(k)) for k in info]
-    if any("dzien wolny" in k for k in keys):
-        return _TAG_DAY_OFF
-    if struck:
-        return _TAG_CANCELLED
-    for fragment, tag in _LESSON_INFO_TAGS:
-        if any(fragment in k for k in keys):
-            return tag
-    return None
 
 
 def _lesson_info_text(key: str, value: Any) -> str:
@@ -269,7 +231,7 @@ def _lesson_to_calendar_event(period: dict) -> CalendarEvent | None:
     if period.get("struck"):
         desc_parts.append("Lekcja przekreślona w planie (odwołana lub przeniesiona)")
     description = "\n".join(desc_parts)
-    tag = _lesson_tag(
+    tag = lesson_tag(
         info, struck=bool(period.get("struck")), day_off=bool(period.get("day_off"))
     )
     if tag:

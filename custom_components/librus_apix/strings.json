@@ -160,6 +160,9 @@
       "new_note": {
         "name": "New note"
       },
+      "new_timetable_change": {
+        "name": "New timetable change"
+      },
       "new_behavior_entry": {
         "name": "New behavior entry"
       }
