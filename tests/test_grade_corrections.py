@@ -146,10 +146,11 @@ def test_original_missing_from_the_list():
 
 
 def test_ambiguous_original_is_not_guessed():
-    """Librus gives no date, so two identical candidates cannot be told apart."""
+    """Librus gives no date; identical candidates with no neighbour cannot be told apart."""
     grades = [
         _grade("1", "2026-09-10"),
         _grade("1", "2026-09-17"),
+        _grade("5", "2026-09-20", category="sprawdzian"),
         _grade("4", "2026-09-28", description="1 (kartkówka)"),
     ]
 
@@ -157,7 +158,52 @@ def test_ambiguous_original_is_not_guessed():
 
     assert linked[0]["corrected_by"] is None
     assert linked[1]["corrected_by"] is None
-    assert linked[2]["correction_of"] == {"grade": "1", "category": "kartkówka", "date": None}
+    assert linked[3]["correction_of"] == {"grade": "1", "category": "kartkówka", "date": None}
+
+
+def test_adjacent_candidate_wins_when_several_fit():
+    """librus-apix appends bracketed grades [original, correction] after the normal ones."""
+    grades = [
+        _grade("1", "2026-09-10"),  # a normal 1, never corrected
+        _grade("5", "2026-09-12", category="sprawdzian"),
+        _grade("1", "2026-09-17"),  # bracket: original ...
+        _grade("4", "2026-09-28", description="1 (kartkówka)"),  # ... and its correction
+    ]
+
+    linked = link_grade_corrections(grades)
+
+    assert linked[0]["corrected_by"] is None
+    assert linked[2]["corrected_by"] == {"grade": "4", "category": "kartkówka", "date": "2026-09-28"}
+    assert linked[3]["correction_of"]["date"] == "2026-09-17"
+
+
+def test_two_identical_corrected_pairs_are_linked_each_to_its_own_neighbour():
+    grades = [
+        _grade("1", "2026-09-10"),
+        _grade("4", "2026-09-20", description="1 (kartkówka)"),
+        _grade("1", "2026-09-10"),
+        _grade("5", "2026-09-25", description="1 (kartkówka)"),
+    ]
+
+    linked = link_grade_corrections(grades)
+
+    assert linked[0]["corrected_by"]["grade"] == "4"
+    assert linked[2]["corrected_by"]["grade"] == "5"
+    assert linked[1]["correction_of"]["grade"] == "1"
+    assert linked[3]["correction_of"]["grade"] == "1"
+
+
+def test_neighbour_of_another_category_does_not_count():
+    grades = [
+        _grade("1", "2026-09-10"),
+        _grade("1", "2026-09-12"),
+        _grade("1", "2026-09-17", category="sprawdzian"),
+        _grade("4", "2026-09-28", description="1 (kartkówka)"),
+    ]
+
+    linked = link_grade_corrections(grades)
+
+    assert all(g["corrected_by"] is None for g in linked)
 
 
 def test_original_dated_after_the_correction_is_not_a_candidate():
