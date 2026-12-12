@@ -157,3 +157,99 @@ def test_next_boundary():
 def test_bad_times_ignored():
     tt = [_lesson("2026-10-02", 1, "", ""), _lesson("2026-10-02", 2, "x", "y")]
     assert next_lesson_view(tt, _at("2026-10-02T07:00:00"))["state"] is None
+
+
+# ---------------------------------------------------------------------------
+# Encje (start z cache, bez odswiezenia) i timer na granicy lekcji
+# ---------------------------------------------------------------------------
+
+from unittest.mock import AsyncMock, patch  # noqa: E402
+
+from homeassistant.core import HomeAssistant  # noqa: E402
+from homeassistant.helpers import entity_registry as er  # noqa: E402
+from pytest_homeassistant_custom_component.common import (  # noqa: E402
+    async_fire_time_changed,
+)
+
+from custom_components.librus_apix.const import DOMAIN  # noqa: E402
+from custom_components.librus_apix._data_store import LibrusCache  # noqa: E402
+
+
+async def _setup(hass, entry, client, set_now, now_iso, timetable=TT):
+    set_now(now_iso)
+    cached = {
+        "student_info": None, "grades": [], "messages": [], "grades_by_subject": {},
+        "upcoming_exams": [], "schedule": [], "timetable": timetable,
+        "attendance": [], "attendance_frequency": {}, "attendance_by_subject": {},
+        "announcements": [], "current_semester": 1,
+    }
+    with patch(
+        "custom_components.librus_apix.LibrusDataStore", autospec=True
+    ) as store_cls, patch(
+        "custom_components.librus_apix.coordinator.LibrusDataUpdateCoordinator._scheduled_refresh",
+        new=AsyncMock(),
+    ):
+        store_cls.return_value.async_load = AsyncMock(return_value=LibrusCache(
+            data=cached, saved_at=dt_util.utcnow(),
+            seeded=frozenset(), version_changed=False,
+        ))
+        store_cls.return_value.async_save = AsyncMock()
+        entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    registry = er.async_get(hass)
+
+    def state(key):
+        entity_id = registry.async_get_entity_id(
+            "sensor", DOMAIN, f"{entry.entry_id}_{key}"
+        )
+        assert entity_id, key
+        return hass.states.get(entity_id)
+
+    return state
+
+
+async def test_entities_from_cache_start(
+    hass: HomeAssistant, mock_config_entry, mock_librus_client, set_now
+):
+    state = await _setup(
+        hass, mock_config_entry, mock_librus_client, set_now, "2026-10-02T08:10:00"
+    )
+    assert state("plan_dzis").state == "2"
+    assert state("plan_dzis").attributes["date"] == "2026-10-02"
+    assert len(state("plan_dzis").attributes["lessons"]) == 2
+    assert state("plan_jutro").attributes["date"] == "2026-10-05"
+    nxt = state("nastepna_lekcja")
+    assert nxt.state == "Polski" and nxt.attributes["in_progress"] is True
+
+
+async def test_next_lesson_switches_at_boundary(
+    hass: HomeAssistant, mock_config_entry, mock_librus_client, set_now
+):
+    state = await _setup(
+        hass, mock_config_entry, mock_librus_client, set_now, "2026-10-02T08:10:00"
+    )
+    assert state("nastepna_lekcja").state == "Polski"
+    set_now("2026-10-02T08:45:00")
+    async_fire_time_changed(hass, _at("2026-10-02T08:45:00"))
+    await hass.async_block_till_done()
+    nxt = state("nastepna_lekcja")
+    assert nxt.state == "Matematyka" and nxt.attributes["in_progress"] is False
+    # Po ostatniej lekcji dnia "dzis" przechodzi na poniedzialek.
+    set_now("2026-10-02T09:40:00")
+    async_fire_time_changed(hass, _at("2026-10-02T09:40:00"))
+    await hass.async_block_till_done()
+    assert state("plan_dzis").attributes["date"] == "2026-10-05"
+    assert state("nastepna_lekcja").state == "Historia"
+
+
+async def test_unload_cancels_timer(
+    hass: HomeAssistant, mock_config_entry, mock_librus_client, set_now
+):
+    await _setup(
+        hass, mock_config_entry, mock_librus_client, set_now, "2026-10-02T08:10:00"
+    )
+    assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, _at("2026-10-02T08:45:00"))
+    await hass.async_block_till_done()

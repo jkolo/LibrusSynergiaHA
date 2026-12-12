@@ -99,6 +99,15 @@
       "latest_announcement": {
         "name": "Latest announcement"
       },
+      "plan_today": {
+        "name": "Today's plan"
+      },
+      "plan_tomorrow": {
+        "name": "Tomorrow's plan"
+      },
+      "next_lesson": {
+        "name": "Next lesson"
+      },
       "last_refresh": {
         "name": "Last refresh"
       },

@@ -17,14 +17,16 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
-from homeassistant.util import slugify
+from homeassistant.util import dt as dt_util, slugify
 
 from .coordinator import _BEHAVIOR_GRADE_FIELDS, LibrusDataUpdateCoordinator
 from .entity import LibrusBaseEntity
 from .grade_values import parse_grade_value
+from .plan_view import next_boundary, next_lesson_view, plan_day_view
 from .time_utils import days_until, is_recent, today as _today
 
 _LOGGER = logging.getLogger(__name__)
@@ -1049,6 +1051,118 @@ class LibrusSubjectAverageSensor(LibrusBaseEntity, SensorEntity):
 
 
 # ---------------------------------------------------------------------------
+# Plan lekcji: dzis / jutro / nastepna lekcja
+# ---------------------------------------------------------------------------
+
+
+class LibrusPlanSensor(LibrusBaseEntity, SensorEntity):
+    """Baza sensorow planu: odswieza sie z koordynatorem i na granicach lekcji.
+
+    Bez ticku co minute: timer (`async_track_point_in_time`) na najblizszy
+    poczatek/koniec lekcji, przeplanowany po odpaleniu i po kazdej aktualizacji
+    koordynatora (tez po ticku polnocy). Dane sa liczone z lokalnego cache.
+    """
+
+    _key: str
+
+    def __init__(
+        self,
+        coordinator: LibrusDataUpdateCoordinator,
+        config_entry: ConfigEntry,
+    ) -> None:
+        super().__init__(coordinator, config_entry)
+        self._attr_unique_id = f"{config_entry.entry_id}_{self._key}"
+        self._unsub_boundary: CALLBACK_TYPE | None = None
+
+    def _timetable(self) -> list[dict[str, Any]]:
+        return self._data().get("timetable") or []
+
+    @callback
+    def _cancel_boundary(self) -> None:
+        if self._unsub_boundary is not None:
+            self._unsub_boundary()
+            self._unsub_boundary = None
+
+    @callback
+    def _schedule_boundary(self) -> None:
+        self._cancel_boundary()
+        point = next_boundary(self._timetable(), dt_util.now())
+        if point is not None:
+            self._unsub_boundary = async_track_point_in_time(
+                self.hass, self._boundary_reached, point
+            )
+
+    @callback
+    def _boundary_reached(self, _now: datetime) -> None:
+        self._unsub_boundary = None
+        self.async_write_ha_state()
+        self._schedule_boundary()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._schedule_boundary()
+        self.async_on_remove(self._cancel_boundary)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._schedule_boundary()
+        super()._handle_coordinator_update()
+
+
+class LibrusPlanDaySensor(LibrusPlanSensor):
+    """Plan "dzis" (offset 0) albo "jutro" (offset 1).
+
+    Stan = liczba lekcji, ktore sie odbywaja (bez odwolanych i dni wolnych);
+    None, gdy pobrany plan nie obejmuje takiego dnia.
+    """
+
+    def __init__(
+        self,
+        coordinator: LibrusDataUpdateCoordinator,
+        config_entry: ConfigEntry,
+        *,
+        key: str,
+        translation_key: str,
+        icon: str,
+        offset: int,
+    ) -> None:
+        self._key = key
+        self._offset = offset
+        self._attr_translation_key = translation_key
+        self._attr_icon = icon
+        super().__init__(coordinator, config_entry)
+
+    def _view(self) -> dict[str, Any]:
+        return plan_day_view(self._timetable(), dt_util.now(), offset=self._offset)
+
+    @property
+    def native_value(self) -> StateType:
+        return self._view()["state"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        view = self._view()
+        return {"date": view["date"], "lessons": view["lessons"]}
+
+
+class LibrusNextLessonSensor(LibrusPlanSensor):
+    """Przedmiot trwajacej albo najblizszej lekcji, ktora sie odbywa."""
+
+    _key = "nastepna_lekcja"
+    _attr_translation_key = "next_lesson"
+    _attr_icon = "mdi:clock-outline"
+
+    @property
+    def native_value(self) -> StateType:
+        return next_lesson_view(self._timetable(), dt_util.now())["state"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        view = next_lesson_view(self._timetable(), dt_util.now())
+        return {k: v for k, v in view.items() if k != "state"}
+
+
+# ---------------------------------------------------------------------------
 # Diagnostic: last refresh timestamps
 # ---------------------------------------------------------------------------
 
@@ -1102,6 +1216,17 @@ async def async_setup_entry(
         for description in SENSORS
     ]
     static_entities.append(LibrusRefreshDiagSensor(coordinator, config_entry))
+    static_entities.extend([
+        LibrusPlanDaySensor(
+            coordinator, config_entry, key="plan_dzis", translation_key="plan_today",
+            icon="mdi:calendar-today", offset=0,
+        ),
+        LibrusPlanDaySensor(
+            coordinator, config_entry, key="plan_jutro", translation_key="plan_tomorrow",
+            icon="mdi:calendar-arrow-right", offset=1,
+        ),
+        LibrusNextLessonSensor(coordinator, config_entry),
+    ])
     async_add_entities(static_entities)
 
     # Per-subject sensors — track newly appearing subjects. The first refresh

@@ -25,9 +25,19 @@ Integracja tworzy następujące sensory:
 | `sensor.librus_wiadomosci` | Ostatnie 5 wiadomości z pełną treścią | liczba nieprzeczytanych |
 | `sensor.librus_terminarz` | Nadchodzące wpisy terminarza (sprawdziany, dni wolne, wycieczki…) z opisem i nauczycielem | liczba wpisów |
 | `sensor.librus_zadania_domowe` | Zadania domowe z terminem w najbliższych 30 dniach | liczba zadań |
+| `sensor.librus_plan_dzis` | Plan na dziś (do końca ostatniej lekcji, potem najbliższy dzień z lekcjami); atrybuty `date`, `lessons` (numer, godziny, przedmiot, sala, tag, temat) | liczba lekcji, które się odbywają |
+| `sensor.librus_plan_jutro` | Następny dzień z lekcjami po „dziś” (w piątek poniedziałek); te same atrybuty | liczba lekcji |
+| `sensor.librus_nastepna_lekcja` | Trwająca albo najbliższa lekcja (bez odwołanych i dni wolnych); atrybuty `starts_at`, `ends_at`, `in_progress`, `room`, `lesson_number`, `date`, `tag` | przedmiot |
 | `sensor.librus_uwagi` | Uwagi (pozytywne, negatywne, neutralne) z treścią, kategorią i nauczycielem; atrybuty `positive` / `negative` / `neutral`, `latest` | liczba uwag |
 | `sensor.librus_<przedmiot>` | Oceny z danego przedmiotu (np. `sensor.librus_matematyka`) | lista ocen: "4, 3+, 5" |
 | `sensor.librus_srednia_<przedmiot>` | **Średnia** z danego przedmiotu (np. `sensor.librus_srednia_matematyka`) | float (wykres 📈) |
+
+Sensory planu przeliczają się na granicach lekcji (bez zapytań do Librusa). „Za ile minut” policzysz szablonem z `starts_at`:
+
+```jinja
+{% set start = state_attr('sensor.librus_nastepna_lekcja', 'starts_at') %}
+{% if start %}{{ ((as_datetime(start) - now()).total_seconds() // 60) | int }} min{% endif %}
+```
 
 Sensory średnich mają `state_class: measurement` — HA automatycznie rysuje dla nich wykres historyczny po kliknięciu w encję.
 
