@@ -146,14 +146,25 @@ def _short_description(text: str) -> str:
     return text[: _EVENT_DESCRIPTION_MAX - 1] + "…"
 
 
-def _absence_key(att: dict) -> tuple:
-    """Identity of an absence/lateness entry."""
-    return (
-        att.get("date", ""),
-        att.get("subject", ""),
-        att.get("period"),
-        att.get("symbol", ""),
-    )
+# Symbole frekwencji, ktore daja zdarzenie `new_absence`: nieobecnosc
+# (nb/u), spoznienie (sp) i zwolnienie (zw).
+_TRACKED_ATTENDANCE = ("is_absence", "is_late", "is_release")
+_MAX_ABSENCE_SYMBOLS = 1000
+
+
+def _absence_key(att: dict) -> str:
+    """Identity of an attendance entry: Librus link, else (date, lesson, subject).
+
+    Symbol nie nalezy do klucza — usprawiedliwienie (`nb` -> `u`) to ten sam
+    wpis w nowym stanie, a nie nowy wpis.
+    """
+    if href := att.get("href"):
+        return href
+    return f"{att.get('date', '')}|{att.get('period')}|{att.get('subject', '')}"
+
+
+def _is_tracked_attendance(att: dict) -> bool:
+    return any(att.get(flag) for flag in _TRACKED_ATTENDANCE)
 
 
 def _schedule_key(ev: dict) -> tuple:
@@ -310,7 +321,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._seen_grade_ids: OrderedDict[tuple, None] = OrderedDict()
         self._seen_exam_ids: OrderedDict[tuple, None] = OrderedDict()
         self._seen_announcement_keys: OrderedDict[tuple, None] = OrderedDict()
-        self._seen_absence_keys: OrderedDict[tuple, None] = OrderedDict()
+        self._seen_absence_keys: OrderedDict[str, None] = OrderedDict()
+        # Ostatni znany symbol kazdego wpisu frekwencji (klucz z `_absence_key`);
+        # trwale w cache, zeby usprawiedliwienie po restarcie nie zginelo.
+        self._absence_symbols: dict[str, str] = {}
         self._seen_homework_keys: OrderedDict[tuple, None] = OrderedDict()
         self._seen_schedule_keys: OrderedDict[tuple, None] = OrderedDict()
         self._seen_note_ids: OrderedDict[Any, None] = OrderedDict()
@@ -427,8 +441,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
         elif domain == "attendance":
             for att in data.get("attendance", []) or []:
-                if att.get("is_absence") or att.get("is_late"):
-                    _add_lru(self._seen_absence_keys, _absence_key(att))
+                if _is_tracked_attendance(att):
+                    key = _absence_key(att)
+                    _add_lru(self._seen_absence_keys, key)
+                    self._set_absence_symbol(key, att.get("symbol", ""))
         elif domain == "homework":
             for hw in data.get("homework", []) or []:
                 _add_lru(self._seen_homework_keys, _homework_key(hw))
@@ -441,6 +457,15 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif domain == "behavior":
             for key in _behavior_keys(data.get("behavior")):
                 _add_lru(self._seen_behavior_keys, key)
+
+    def restore_from_cache(self, cached: Any) -> None:
+        """Start z cache (`LibrusCache`): dane, seen-sety i stan zapamietanych dziedzin."""
+        self.data = cached.data
+        self._seed_seen_sets_from_data(cached.data)
+        self._seeded = set(cached.seeded)
+        # Zapamietane symbole frekwencji maja pierwszenstwo przed tymi z danych.
+        self._absence_symbols.update(cached.absence_symbols)
+        self._first_run = False
 
     def _seed_seen_sets_from_data(self, data: dict[str, Any]) -> None:
         """Seed seen-sets z danych (np. cache po starcie) bez zdarzen.
@@ -985,7 +1010,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_full_refresh = saved_at
         if self.data_store is not None:
             self.hass.async_create_task(
-                self.data_store.async_save(result, saved_at, seeded=self._seeded)
+                self.data_store.async_save(
+                    result, saved_at, seeded=self._seeded,
+                    absence_symbols=self._absence_symbols,
+                )
             )
 
     def _queue_event(self, key: str, payload: dict[str, Any]) -> None:
@@ -1111,27 +1139,51 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "description": ann.get("description", ""),
                 })
 
+    def _set_absence_symbol(self, key: str, symbol: str) -> None:
+        self._absence_symbols.pop(key, None)
+        self._absence_symbols[key] = symbol
+        while len(self._absence_symbols) > _MAX_ABSENCE_SYMBOLS:
+            self._absence_symbols.pop(next(iter(self._absence_symbols)))
+
     def _emit_attendance(self, attendance: list[dict] | None) -> None:
         for att in attendance or []:
-            if not (att.get("is_absence") or att.get("is_late")):
+            key = _absence_key(att)
+            symbol = att.get("symbol", "")
+            previous = self._absence_symbols.get(key)
+            tracked = _is_tracked_attendance(att)
+            if previous is not None and previous == symbol:
                 continue
-            abs_key = _absence_key(att)
-            if abs_key not in self._seen_absence_keys:
-                _add_lru(self._seen_absence_keys, abs_key)
-                _LOGGER.debug(
-                    "New absence: %s %s (%s)",
-                    att.get("date"), att.get("subject"), att.get("symbol"),
-                )
-                self._queue_event(EVENT_KEY_NEW_ABSENCE, {
-                    "date": att.get("date", ""),
-                    "subject": att.get("subject", ""),
-                    "type": att.get("type", ""),
-                    "symbol": att.get("symbol", ""),
-                    "period": att.get("period"),
-                    "teacher": att.get("teacher", ""),
-                    "is_unjustified": bool(att.get("is_unjustified", False)),
-                    "is_late": bool(att.get("is_late", False)),
-                })
+            if previous is not None:
+                # Znany wpis zmienil symbol; emitujemy tylko, gdy nowy stan
+                # jest sledzony (nb/u/sp/zw), zmiana na `ob` jest cicha.
+                change = "justified" if (previous, symbol) == ("nb", "u") else "changed"
+            elif key in self._seen_absence_keys:
+                change, previous = "changed", None  # stan sprzed cache nieznany
+            else:
+                change = "new"
+            if tracked:
+                _add_lru(self._seen_absence_keys, key)
+            if tracked or previous is not None:
+                self._set_absence_symbol(key, symbol)
+            if not tracked or (change == "changed" and previous is None):
+                continue
+            _LOGGER.debug(
+                "Absence %s: %s %s (%s)", change,
+                att.get("date"), att.get("subject"), symbol,
+            )
+            self._queue_event(EVENT_KEY_NEW_ABSENCE, {
+                "date": att.get("date", ""),
+                "subject": att.get("subject", ""),
+                "type": att.get("type", ""),
+                "symbol": symbol,
+                "period": att.get("period"),
+                "teacher": att.get("teacher", ""),
+                "is_unjustified": bool(att.get("is_unjustified", False)),
+                "is_late": bool(att.get("is_late", False)),
+                "is_release": bool(att.get("is_release", False)),
+                "change": change,
+                "previous": previous,
+            })
 
     def _emit_homework(self, homework: list[dict] | None) -> None:
         for hw in homework or []:

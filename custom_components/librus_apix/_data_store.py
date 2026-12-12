@@ -30,6 +30,8 @@ class LibrusCache:
     seeded: frozenset[str]
     # Cache zapisala inna wersja integracji — warto odswiezyc dane szybko.
     version_changed: bool
+    # Ostatni znany symbol wpisow frekwencji (puste, gdy schemat kluczy sie zmienil).
+    absence_symbols: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class LibrusDataStore:
@@ -74,10 +76,17 @@ class LibrusDataStore:
                 if raw.get("_seen_schema") == SEEN_SCHEMA
                 else frozenset()
             )
+            same_schema = raw.get("_seen_schema") == SEEN_SCHEMA
+            absence_symbols = (
+                {str(k): str(v) for k, v in (raw.get("_absence_symbols") or {}).items()}
+                if same_schema
+                else {}
+            )
             return LibrusCache(
                 data=data,
                 saved_at=saved_at,
                 seeded=seeded,
+                absence_symbols=absence_symbols,
                 version_changed=(
                     raw.get("_integration_version") != self._integration_version
                 ),
@@ -92,6 +101,7 @@ class LibrusDataStore:
         timestamp: datetime,
         *,
         seeded: Iterable[str] = (),
+        absence_symbols: dict[str, str] | None = None,
     ) -> None:
         """Zapisz coordinator.data, timestamp i stan zapamietanych dziedzin."""
         try:
@@ -100,6 +110,7 @@ class LibrusDataStore:
                 "_seen_schema": SEEN_SCHEMA,
                 "_integration_version": self._integration_version,
                 "_seeded": sorted(seeded),
+                "_absence_symbols": dict(absence_symbols or {}),
                 "data": self._to_json_safe(data),
             })
         except (TypeError, ValueError) as err:

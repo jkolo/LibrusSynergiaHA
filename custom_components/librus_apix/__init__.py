@@ -1850,6 +1850,7 @@ class LibrusApiClient:
                         "period": entry.period,
                         "topic": entry.topic or "",
                         "semester": entry.semester,
+                        "href": getattr(entry, "href", "") or "",
                         "excursion": bool(entry.excursion),
                         "is_present": sym == "ob",
                         "is_absence": sym in ("nb", "u"),
@@ -2393,10 +2394,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LibrusConfigEntry) -> bo
     cached = await data_store.async_load()
 
     if cached is not None:
-        coordinator.data, saved_at = cached.data, cached.saved_at
-        coordinator._seed_seen_sets_from_data(coordinator.data)
-        coordinator._seeded = set(cached.seeded)
-        coordinator._first_run = False
+        saved_at = cached.saved_at
+        coordinator.restore_from_cache(cached)
         _LOGGER.debug(
             "Loaded coordinator data from cache (saved %s), skipping first_refresh",
             saved_at.isoformat(),

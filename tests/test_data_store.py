@@ -192,3 +192,17 @@ async def test_load_survives_storage_exception(hass: HomeAssistant) -> None:
     store = LibrusDataStore(hass, "entry_abc")
     with patch.object(store._store, "async_load", side_effect=ValueError("bad json")):
         assert await store.async_load() is None
+
+
+async def test_absence_symbols_roundtrip_and_drop_on_other_schema(
+    hass: HomeAssistant, sample_data
+) -> None:
+    store = LibrusDataStore(hass, "entry_abs", "4.1.0")
+    await store.async_save(
+        sample_data, dt_util.utcnow(), absence_symbols={"a/1": "nb"}
+    )
+    assert (await store.async_load()).absence_symbols == {"a/1": "nb"}
+    raw = await store._store.async_load()
+    raw["_seen_schema"] = 0
+    await store._store.async_save(raw)
+    assert (await store.async_load()).absence_symbols == {}

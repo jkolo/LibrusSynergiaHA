@@ -27,9 +27,10 @@ def _ev(**over):
     return base
 
 
-def test_seen_schema_is_three():
-    # Klucze terminarza i zadan zmienily ksztalt (v3); STORAGE_VERSION bez zmian.
-    assert SEEN_SCHEMA == 3
+def test_seen_schema_covers_current_key_shapes():
+    # v3: terminarz i zadania; v4: oceny z kategoria, nieobecnosci, zmiany planu.
+    # STORAGE_VERSION bez zmian.
+    assert SEEN_SCHEMA == 4
 
 
 def test_schedule_key_is_href_and_date_when_href_present():

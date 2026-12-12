@@ -42,10 +42,7 @@ async def _restart(hass, fake_client, store) -> LibrusDataUpdateCoordinator:
     """Nowy koordynator wystartowany z cache, jak async_setup_entry."""
     cached = await store.async_load()
     coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
-    coordinator.data = cached.data
-    coordinator._seed_seen_sets_from_data(coordinator.data)
-    coordinator._seeded = set(cached.seeded)
-    coordinator._first_run = False
+    coordinator.restore_from_cache(cached)
     return coordinator
 
 
