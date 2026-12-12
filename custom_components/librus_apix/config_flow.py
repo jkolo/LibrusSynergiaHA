@@ -14,6 +14,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import config_validation as cv
+from librus_apix.exceptions import AuthorizationError, TokenKeyError
 
 from . import close_client, isolated_client
 from .const import (
@@ -53,6 +54,10 @@ STEP_REAUTH_DATA_SCHEMA = vol.Schema(
 )
 
 
+class InvalidAuth(ValueError):
+    """Librus odrzucil login/haslo (w odroznieniu od bledu polaczenia)."""
+
+
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Validate the user input allows us to connect."""
     username = data[CONF_USERNAME]
@@ -69,6 +74,9 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
 
         return {"title": f"Librus APIX ({username})"}
 
+    except (AuthorizationError, TokenKeyError) as ex:
+        _LOGGER.warning("Librus rejected the credentials in the config flow: %s", ex)
+        raise InvalidAuth("Invalid credentials") from ex
     except Exception as ex:
         _LOGGER.exception("Authentication error during config flow")
         raise ValueError("Cannot connect") from ex
@@ -102,6 +110,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             try:
                 info = await validate_input(self.hass, user_input)
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
             except ValueError:
                 errors["base"] = "cannot_connect"
             except Exception:  # pylint: disable=broad-except
@@ -138,6 +148,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self.hass,
                     {CONF_USERNAME: username, CONF_PASSWORD: user_input[CONF_PASSWORD]},
                 )
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
             except ValueError:
                 errors["base"] = "cannot_connect"
             except Exception:  # pylint: disable=broad-except
@@ -176,6 +188,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             try:
                 await validate_input(self.hass, user_input)
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
             except ValueError:
                 errors["base"] = "cannot_connect"
             except Exception:  # pylint: disable=broad-except

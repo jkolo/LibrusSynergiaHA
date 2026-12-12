@@ -95,20 +95,20 @@ Biblioteka `librus-apix` jest **synchroniczna**. Każde wywołanie owija `loop.r
 ### Resilience: maintenance Librusa i błędy logowania
 
 Librus ma okresowe przerwy (zwykle raz dziennie). Wzorzec:
-- `async_setup_entry` rzuca `ConfigEntryNotReady` jeśli pierwsze logowanie się nie uda (przerwa, błąd chwilowy) — HA retryuje setup z exponential backoff. Dwa odrzucenia hasła z rzędu dają `ConfigEntryAuthFailed` (reauth).
+- `async_setup_entry` rzuca `ConfigEntryNotReady` jeśli pierwsze logowanie się nie uda (przerwa, błąd chwilowy) — HA retryuje setup z exponential backoff. Stan logowania (`AuthState`: licznik odrzuceń, backoff, blokady modułów) żyje w `hass.data[DOMAIN][entry_id]`, więc przeżywa ponowne tworzenie klienta przy retry setupu: pierwsze odrzucenie hasła → `ConfigEntryNotReady` (+ backoff 5 min), drugie z rzędu → `ConfigEntryAuthFailed` (reauth). Po pierwszym odrzuceniu kolejny refresh jest planowany na koniec backoffu (`credential_retry_delay`), nie za pełny interwał. Config flow rozróżnia `invalid_auth` (`AuthorizationError`/`TokenKeyError`) od `cannot_connect`.
 - **Tabela logowania** (`async_authenticate` rzuca wyjątki, nie zwraca `False`):
 
   | Sytuacja | Wyjątek / skutek |
   |---|---|
   | `MaintananceError` | `LibrusMaintenanceError` → `None`, nie liczone |
-  | `requests.RequestException`, `ValueError`, `KeyError`, `IndexError` i inne | `LibrusTransientError` → `None`, nie liczone |
+  | `requests.RequestException`, `ValueError`, `KeyError`, `IndexError` i inne | `LibrusTransientError` → `None`, nie liczone; krótka blokada logowania 120 s (żeby reszta cyklu nie logowała się od nowa; dotyczy też przerwy serwisowej) |
   | logowanie zablokowane backoffem | `LibrusTransientError` |
   | `AuthorizationError` / `TokenKeyError` | licznik porażek, backoff `_auth_blocked_until` 5 min ×2 do 2 h; pierwsze odrzucenie → `LibrusTransientError`, drugie z rzędu → `LibrusAuthError` |
 
   Udane logowanie zeruje licznik i backoff.
 - **Walidacja sesji**: cykl zaczyna się od `student_info`, reszta fetcherów idzie w losowej kolejności.
-- **Moduł bez dostępu**: „Brak dostępu” zaraz po świeżym logowaniu, przy działającej sesji (sonda OK) blokuje etykietę w `_with_retry` (`self._no_access`): 1 h za pierwszym razem, 24 h przy powtórce, info w logu raz. Wyjątek: usługi na żądanie (`message_content`, `attachment`, `list_messages`) i `student information`. Oceny zachowują własną obsługę (`[]`).
-- W `_async_update_data`: pobranie ocen `None` → poprzednie dane z cache (`self.data`). Gdy oceny są, każda sekcja z `None` zostaje przy poprzednich danych (`_keep(new, key)`: `schedule`, `timetable`, `attendance`, `announcements`, `upcoming_exams`, `homework`, `notes`, `lesson_topics`); `[]` jest poprawnym wynikiem. Fetchery terminarza i planu dostają poprzednią listę (`previous=`) i dla nieudanego miesiąca/tygodnia wstawiają z niej wpisy z tego zakresu; `None` zwracają dopiero, gdy nie udał się żaden. To zapobiega znikaniu encji z dashboardu podczas maintenance'u.
+- **Moduł bez dostępu**: „Brak dostępu” zaraz po świeżym logowaniu, przy działającej sesji (sonda OK) blokuje etykietę w `_with_retry` (`self._no_access`): 1 h za pierwszym razem, 24 h przy powtórce, info w logu raz. Sonda sesji jest trójstanowa (`_token_still_valid`: True / False / None) — niejednoznaczna (timeout) oznacza `None` bez blokady i bez reauth. Bez blokady: usługi na żądanie (`message_content`, `attachment`), `student information` i `grades` (oceny same zwracają `[]`).
+- W `_async_update_data`: pobranie ocen `None` → poprzednie dane z cache (`self.data`). Gdy oceny są, każda sekcja z `None` zostaje przy poprzednich danych (`_keep(new, key)`: `schedule`, `timetable`, `attendance`, `announcements`, `upcoming_exams`, `homework`, `notes`, `lesson_topics`); `[]` jest poprawnym wynikiem. Fetchery terminarza i planu dostają poprzednią listę (`previous=`) i dla nieudanego miesiąca/tygodnia wstawiają z niej wpisy z tego zakresu; `None` zwracają dopiero, gdy nie udał się żaden. Częściowe pobranie jest raportowane (`take_partial()`) i takiej dziedziny nie seedujemy ani nie emitujemy w tym cyklu. Cykle, w których fetchery pominięto przez logowanie/przerwę (`take_login_skipped()`), nie liczą się do repair issue „biblioteka przestarzała”. To zapobiega znikaniu encji z dashboardu podczas maintenance'u.
 
 ### Logika semestru
 

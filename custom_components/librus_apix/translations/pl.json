@@ -26,6 +26,7 @@
       }
     },
     "error": {
+      "invalid_auth": "Nieprawidłowy login lub hasło.",
       "cannot_connect": "Nie udało się połączyć z Librus. Sprawdź dane logowania.",
       "unknown": "Wystąpił nieoczekiwany błąd"
     },
