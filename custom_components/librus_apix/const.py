@@ -15,7 +15,9 @@ SCAN_INTERVAL = timedelta(hours=2)
 # kazda dziedzina zostanie od nowa tylko zapamietana (bez zdarzen). Nie myl z
 # STORAGE_VERSION w _data_store.py (format pliku, jego zmiana kasuje cache).
 # 2: oceny punktowe i opisowe nienumeryczne (pakiet ocen) — nowe wpisy w liscie ocen.
-SEEN_SCHEMA = 2
+# 3: klucz wpisu terminarza = href; klucz zadania domowego po zamianie pol
+#    subject/topic (pakiet parserow planu i terminarza).
+SEEN_SCHEMA = 3
 
 # Default values
 DEFAULT_MESSAGES_COUNT = 10

@@ -125,6 +125,18 @@ def _homework_key(hw: dict) -> tuple:
     )
 
 
+# Payload `new_schedule_event`: pelny Opis (wieloliniowy) potrafi miec kilka
+# tysiecy znakow, a atrybuty encji zdarzenia trafiaja do recordera.
+_EVENT_DESCRIPTION_MAX = 500
+
+
+def _short_description(text: str) -> str:
+    text = text or ""
+    if len(text) <= _EVENT_DESCRIPTION_MAX:
+        return text
+    return text[: _EVENT_DESCRIPTION_MAX - 1] + "…"
+
+
 def _absence_key(att: dict) -> tuple:
     """Identity of an absence/lateness entry."""
     return (
@@ -136,8 +148,15 @@ def _absence_key(att: dict) -> tuple:
 
 
 def _schedule_key(ev: dict) -> tuple:
-    """Identity of a schedule entry — same tuple as the new_exam detection."""
-    return (ev.get("date", ""), ev.get("subject", ""), ev.get("title", ""))
+    """Identity of a schedule entry: Librus link when present, else content.
+
+    Link (`href`, e.g. "szczegoly/7623657") nie zmienia sie przy edycji wpisu,
+    wiec zmiana tytulu/przedmiotu nie daje falszywego "nowego wpisu". Wpisy bez
+    linku (zastepstwa) dziela sie po (data, przedmiot, tytul).
+    """
+    if href := ev.get("href"):
+        return ("href", href)
+    return ("content", ev.get("date", ""), ev.get("subject", ""), ev.get("title", ""))
 
 
 # Oceny z zachowania, ktorych zmiana wysyla new_behavior_entry.
@@ -1058,7 +1077,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "title": ev.get("title", ""),
                     "subject": ev.get("subject", ""),
                     "category": ev.get("category", ""),
-                    "description": ev.get("description", ""),
+                    "description": _short_description(ev.get("description", "")),
                     "teacher": ev.get("teacher", ""),
                     "date": ev.get("date", ""),
                     "weekday": ev.get("weekday", ""),
