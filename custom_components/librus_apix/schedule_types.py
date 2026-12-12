@@ -4,8 +4,9 @@
 (`EVENT_TYPE_TAGS`), a karta terminarza na etykiete i ikone.
 
 Kolejnosc regul (pierwsza pasujaca wygrywa):
-`teacher_absence` > `day_off` > `cancelled` > `substitution` > `lesson_shift` >
+`teacher_absence` > `day_off` > `cancelled` >
 sprawdziany (`exam`, `quiz`, `class_test`, `assessment`, `essay_test`, `test`) >
+`substitution` > `lesson_shift` >
 `trip` > `parent_meeting` > `reading` > `other`.
 
 Haystack = tytul + przedmiot + kategoria + typ (po `fold`, ASCII); `Opis` liczy
@@ -22,14 +23,18 @@ _PL_ASCII = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACEL
 # Kolejnosc typow sprawdzianow: tez porzadek regul klasyfikacji.
 EXAM_TYPES = ("exam", "quiz", "class_test", "assessment", "essay_test", "test")
 
+# Frazy, nie same rdzenie: "Sprawdzian dyrektorski", "Lektura na ferie" czy
+# "Diagnoza przed przerwa swiateczna" to zwykle wpisy, nie dni wolne.
 _DAY_OFF_KEYWORDS = (
     "dzien wolny",
     "wolne od zaj",
     "wolny od zaj",
-    "dyrektorsk",
-    "przerwa swiateczna",
+    "dzien dyrektorsk",
 )
-_DAY_OFF_RE = re.compile(r"\bferie\b|\bferii\b")
+# "Ferie ..." / "Przerwa swiateczna ..." tylko na poczatku tytulu (lub przedmiotu),
+# oraz "ferie zimowe/letnie/swiateczne/wiosenne" gdziekolwiek.
+_DAY_OFF_START_RE = re.compile(r"^\s*(?:ferie\b|przerwa swiateczna\b)")
+_DAY_OFF_FERIE_RE = re.compile(r"\bferie (?:zimowe|letnie|swiateczne|wiosenne)\b")
 # href zawierajacy "wolne" wskazuje na dzien wolny w terminarzu Librusa.
 _DAY_OFF_HREF = ("szczegoly_wolne", "wolne")
 
@@ -68,17 +73,14 @@ def classify_event(
         return "teacher_absence"
     if (
         any(keyword in haystack for keyword in _DAY_OFF_KEYWORDS)
-        or _DAY_OFF_RE.search(haystack)
+        or _DAY_OFF_FERIE_RE.search(haystack)
+        or _DAY_OFF_START_RE.search(fold(title))
+        or _DAY_OFF_START_RE.search(fold(subject))
         or any(fragment in href_lower for fragment in _DAY_OFF_HREF)
     ):
         return "day_off"
     if "odwolan" in haystack:
         return "cancelled"
-    shifted = bool(_SHIFT_RE.search(haystack))
-    if "zastepstw" in haystack or (_ON_LESSON_RE.search(haystack) and not shifted):
-        return "substitution"
-    if shifted:
-        return "lesson_shift"
     if "sprawdzian" in haystack:
         return "exam"
     if "kartkow" in haystack:
@@ -91,6 +93,11 @@ def classify_event(
         return "essay_test"
     if _TEST_RE.search(haystack):
         return "test"
+    shifted = bool(_SHIFT_RE.search(haystack))
+    if "zastepstw" in haystack or (_ON_LESSON_RE.search(haystack) and not shifted):
+        return "substitution"
+    if shifted:
+        return "lesson_shift"
     if _TRIP_RE.search(haystack):
         return "trip"
     if _MEETING_RE.search(haystack):

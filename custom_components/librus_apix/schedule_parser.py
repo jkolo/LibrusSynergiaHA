@@ -35,19 +35,24 @@ _TIME_RE = re.compile(r"\b([0-2]?\d:[0-5]\d)\b")
 _TIME_ROW_RE = re.compile(r"^\s*(czas|godziny)\s*:", re.IGNORECASE)
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _TAG_RE = re.compile(r"</?(?:b|strong|i|em)\s*>", re.IGNORECASE)
+# "Nr lekcji: 3", "na lekcji nr: 4", "lekcji nr 7"; golego "nr 12" ("Sala nr 12")
+# nie traktujemy jak lekcji. Na koniec forma z dwukropkiem jak w bibliotece.
 _LESSON_NUMBER_RES = (
-    re.compile(r"\bnr(?:\s+lekcji)?\s*:?\s*(\d{1,2})\b", re.IGNORECASE),
+    re.compile(r"\bnr\s+lekcji\s*:?\s*(\d{1,2})\b", re.IGNORECASE),
+    re.compile(r"\blekcji\s+nr\s*:?\s*(\d{1,2})\b", re.IGNORECASE),
     re.compile(r":\s?(\d{1,2})\b"),
 )
 _SUBSTITUTION_SUBJECT_RE = re.compile(
     r"na lekcji nr:?\s*\d+\s*\((.+)\)\s*$", re.IGNORECASE
 )
 
-# Klucze tooltipu Librusa. Linie po `Opis` o innym kluczu (lub bez dwukropka)
-# naleza do wieloliniowego opisu.
-_KNOWN_KEYS = ("Data dodania", "Nauczyciel", "Przedmiot", "Kategoria", "Typ", "Opis")
 _UNKNOWN = "unknown"
 _DEFAULT_TITLE = "Nauczyciel: unknown<br />Opis: unknown"
+# Po `Opis` tylko ten klucz zaczyna nowe pole (Librus dopisuje go na koncu
+# tooltipu); kazda inna linia — takze "Typ: ...", "Zbiorka 7:30", "https://..."
+# — nalezy do wieloliniowego opisu i zostaje w oryginale.
+_AFTER_OPIS_KEY = "Data dodania"
+_FIELD_KEYS = ("Data dodania", "Nauczyciel", "Przedmiot", "Kategoria", "Typ", "Opis")
 
 
 @dataclass
@@ -58,51 +63,57 @@ class ScheduleEvent(_LibraryEvent):
     link: str = ""
 
 
-def fold_details(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
-    """Pary (klucz, wartosc) tooltipu -> slownik szczegolow wpisu.
+def fold_lines(lines: Iterable[str]) -> dict[str, str]:
+    """Surowe linie tooltipu -> slownik szczegolow wpisu.
 
-    Wartosc "unknown" (brak tresci w bibliotece) jest pomijana; linia bez
-    dwukropka oraz linie "klucz: wartosc" o nieznanym kluczu po `Opis` dopisuja
-    sie do `Opis`. Dziala tak samo dla par z naszego parsera i `Event.data`
-    z biblioteki (sciezka awaryjna).
+    Pola "klucz: wartosc"; wartosc "unknown" (brak tresci) jest pomijana. Linie
+    po `Opis` (takze bez dwukropka) dopisujemy do `Opis` bez zmian, dopoki nie
+    trafi sie `Data dodania`. `Opis: unknown` z kolejna linia daje `Opis`
+    z tej linii.
     """
     details: dict[str, str] = {}
-    last_key: str | None = None
-    for key, value in pairs:
-        value = str(value)
-        if key in _KNOWN_KEYS and value.strip().lower() == _UNKNOWN:
-            last_key = None
-        elif value == _UNKNOWN and last_key:
-            details[last_key] += f"\n{key}"
-        elif value == _UNKNOWN:
+    in_opis = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
             continue
-        elif last_key == "Opis" and key not in _KNOWN_KEYS:
-            details[last_key] += f"\n{key}: {value}"
-        else:
+        key, sep, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if in_opis and not (sep and key == _AFTER_OPIS_KEY):
+            details["Opis"] = f"{details['Opis']}\n{line}" if details.get("Opis") else line
+            continue
+        in_opis = False
+        if not sep:
+            continue  # etykieta bez tresci poza opisem
+        if key == "Opis":
+            in_opis = True
+        if value and value.lower() != _UNKNOWN:
             details[key] = value
-            last_key = key
     return details
 
 
 def clean_details(data: Any) -> dict[str, str]:
-    """`Event.data` (dowolny ksztalt, takze z biblioteki) -> czyste szczegoly."""
+    """`Event.data` (takze z biblioteki, sciezka awaryjna) -> czyste szczegoly.
+
+    Biblioteka rozbija linie tooltipu po pierwszym dwukropku, a linie bez
+    dwukropka dostaja "unknown"; odbudowujemy je w linie. Jest idempotentna
+    na wyniku `fold_lines`.
+    """
     if not isinstance(data, dict):
         return {}
-    return fold_details((str(k), v) for k, v in data.items())
+    lines: list[str] = []
+    for key, value in data.items():
+        # "unknown" przy znanym kluczu = brak tresci; przy obcym = linia bez dwukropka.
+        text = key if str(value) == _UNKNOWN and key not in _FIELD_KEYS else f"{key}: {value}"
+        lines.extend(text.split("\n"))
+    return fold_lines(lines)
 
 
-def _title_pairs(title: str) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = []
-    for line in _BR_RE.split(_TAG_RE.sub("", title)):
-        line = line.replace("\xa0", " ").strip()
-        if not line:
-            continue
-        if ":" in line:
-            key, value = line.split(":", 1)
-            pairs.append((key.strip(), value.strip()))
-        else:
-            pairs.append((line, _UNKNOWN))
-    return pairs
+def _title_lines(title: str) -> list[str]:
+    return [
+        line.replace("\xa0", " ")
+        for line in _BR_RE.split(_TAG_RE.sub("", title))
+    ]
 
 
 def lesson_number(text: str) -> int | str:
@@ -159,7 +170,7 @@ def parse_month(html: str) -> DefaultDict[int, list[ScheduleEvent]]:
 
 def _parse_entry(td: Any, day_number: int) -> ScheduleEvent:
     tooltip = td.attrs.get("title", _DEFAULT_TITLE)
-    details = fold_details(_title_pairs(tooltip))
+    details = fold_lines(_title_lines(tooltip))
 
     # Odnosniki (spotkanie online, "Dolacz"): adres zapamietujemy, z tekstu usuwamy.
     link = ""

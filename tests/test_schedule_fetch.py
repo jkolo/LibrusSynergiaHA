@@ -67,19 +67,20 @@ async def test_exposes_description_teacher_and_weekday(hass, client):
     assert ev["description"] == "Funkcje liniowe"
     assert ev["teacher"] == "Jan Kowalski"
     assert ev["weekday"] == _WEEKDAYS[date.today().weekday()]
-    assert ev["details"] == {"Nauczyciel": "Jan Kowalski", "Opis": "Funkcje liniowe"}
+    # Opis jest tylko w `description`, nie dwa razy.
+    assert ev["details"] == {"Nauczyciel": "Jan Kowalski"}
 
 
 async def test_unknown_placeholders_become_empty(hass, client):
     result = await _fetch(
         client,
-        _event({"Nauczyciel": "unknown", "Opis": "unknown", "Sala": "12"}),
+        _event({"Nauczyciel": "unknown", "Opis": "unknown", "Data dodania": "2026-10-19"}),
     )
 
     ev = result[0]
     assert ev["description"] == ""
     assert ev["teacher"] == ""
-    assert ev["details"] == {"Sala": "12"}
+    assert ev["details"] == {"Data dodania": "2026-10-19"}
 
 
 # ---------------------------------------------------------------------------
@@ -199,3 +200,12 @@ async def test_day_off_keywords_from_the_plan(hass, client):
         result = await _fetch(client, _raw_event("", title))
         assert result[0]["event_type"] == "day_off", title
         assert result[0]["is_day_off"] is True
+
+
+async def test_teacher_name_is_not_classified(hass, client):
+    """Nazwisko "Test" w tooltipie (Nauczyciel) nie robi z wpisu testu."""
+    event = _raw_event("Fizyka", "Lekcja")
+    event.data = {"Nauczyciel": "Jan Test"}
+    result = await _fetch(client, event)
+    assert result[0]["event_type"] == "other"
+    assert result[0]["teacher"] == "Jan Test"

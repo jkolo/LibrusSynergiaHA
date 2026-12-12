@@ -285,3 +285,70 @@ async def test_token_error_does_not_trigger_the_fallback(hass, client):
     ):
         await client.async_get_schedule_events(months_ahead=1, only_exams=False)
     fallback.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Wieloliniowy Opis: linie zostaja w oryginale
+# ---------------------------------------------------------------------------
+
+
+def _tooltip_event(title: str):
+    cell = (
+        f'<td title="{title}" onclick="location.href=\'/terminarz/szczegoly/5\'">'
+        "Nr lekcji: 2<br /><span>Historia</span></td>"
+    )
+    return _events(cell)[0]
+
+
+def test_opis_keeps_continuation_lines_raw():
+    ev = _tooltip_event(
+        "Nauczyciel: Nowak Jan&lt;br&gt;Opis: Wyjazd&lt;br&gt;Zbiorka 7:30 pod szkola"
+        "&lt;br&gt;Mapa: https://maps.example/x?a=1&lt;br&gt;Data dodania: 2026-11-27 10:16:13"
+    )
+    assert ev.data["Opis"] == "Wyjazd\nZbiorka 7:30 pod szkola\nMapa: https://maps.example/x?a=1"
+    assert ev.data["Data dodania"] == "2026-11-27 10:16:13"
+
+
+def test_opis_line_that_is_a_url_is_not_split_on_colon():
+    ev = _tooltip_event("Opis: Zobacz&lt;br&gt;https://example.org/a")
+    assert ev.data["Opis"] == "Zobacz\nhttps://example.org/a"
+
+
+def test_known_keys_inside_opis_do_not_overwrite_real_fields():
+    ev = _tooltip_event(
+        "Nauczyciel: Nowak Jan&lt;br&gt;Typ: Sprawdzian&lt;br&gt;Opis: Zakres&lt;br&gt;"
+        "Typ: kartkowka&lt;br&gt;Nauczyciel: ktos inny&lt;br&gt;Kategoria: x"
+    )
+    assert ev.data["Typ"] == "Sprawdzian"
+    assert ev.data["Nauczyciel"] == "Nowak Jan"
+    assert ev.data["Opis"] == "Zakres\nTyp: kartkowka\nNauczyciel: ktos inny\nKategoria: x"
+    assert "Kategoria" not in ev.data
+
+
+def test_opis_unknown_followed_by_a_line_keeps_the_line():
+    ev = _tooltip_event("Nauczyciel: Nowak Jan&lt;br&gt;Opis: unknown&lt;br&gt;Przynies zeszyt")
+    assert ev.data["Opis"] == "Przynies zeszyt"
+
+
+def test_clean_details_library_path_does_not_let_keys_overwrite():
+    assert clean_details({
+        "Nauczyciel": "A", "Typ": "Sprawdzian", "Opis": "Zakres", "Typ ": "x",
+    })["Typ"] == "Sprawdzian"
+    got = clean_details({"Opis": "unknown", "Przynies zeszyt": "unknown", "Data dodania": "d"})
+    assert got == {"Opis": "Przynies zeszyt", "Data dodania": "d"}
+
+
+def test_sala_nr_is_not_a_lesson_number():
+    assert lesson_number("Sala nr 12") == "unknown"
+    assert lesson_number("Spotkanie w sali nr 5") == "unknown"
+    assert lesson_number("Zastępstwo na lekcji nr 7 (wf)") == 7
+    assert lesson_number("lekcji nr: 3") == 3
+
+
+async def test_schedule_fallback_replays_the_fetched_response(hass, client):
+    client._client.post.return_value.text = _day_html(EXAM)
+    with patch("custom_components.librus_apix.parse_month", side_effect=ParseError("x")):
+        result = await client.async_get_schedule_events(months_ahead=1, only_exams=False)
+    assert client._client.post.call_count == 1
+    assert result[0]["subject"] == "Fizyka"  # sparsowane przez biblioteke
+    assert client.take_partial() == {"schedule"}

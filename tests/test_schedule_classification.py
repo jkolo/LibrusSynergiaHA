@@ -58,6 +58,17 @@ URL_OFF = "terminarz/szczegoly_wolne/1"
         ("Wyjście do kina", "", URL, "trip"),
         ("Zebranie z rodzicami", "", URL, "parent_meeting"),
         ("Wywiadówka", "", URL, "parent_meeting"),
+        # frazy, nie rdzenie: zwykle wpisy ze slowami dni wolnych
+        ("Sprawdzian dyrektorski", "Matematyka", URL, "exam"),
+        ("Test dyrektorski", "Angielski", URL, "test"),
+        ("Lektura na ferie", "Język polski", URL, "reading"),
+        ("Pogadanka: bezpieczne ferie", "", URL, "other"),
+        ("Diagnoza przed przerwą świąteczną", "", URL, "other"),
+        ("Ferie letnie", "", URL, "day_off"),
+        ("Przerwa świąteczna: SP", "", URL, "day_off"),
+        # sprawdzian przesuniety dalej jest sprawdzianem; odwolany - nie
+        ("Sprawdzian przesunięty z 10.12", "Matematyka", URL, "exam"),
+        ("Kartkówka odwołana", "Matematyka", URL, "cancelled"),
         # reszta
         ("Rada pedagogiczna", "", URL, "other"),
         ("Konkurs szkolny", "", URL, "other"),
@@ -92,11 +103,6 @@ def test_exam_about_a_reading_stays_exam():
         title="Sprawdzian", subject="język polski",
         description="Sprawdzian ze znajomości lektury", href=URL,
     ) == "exam"
-
-
-def test_teacher_name_is_not_classified():
-    # nazwisko "Test" / "Wycieczka" w polu Nauczyciel nie wchodzi do haystacka
-    assert classify_event(title="Lekcja", subject="Fizyka", href=URL) == "other"
 
 
 def test_exam_types_and_day_off_helper():

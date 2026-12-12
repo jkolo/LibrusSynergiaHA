@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date as _date, datetime as _dt, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypeVar
 
 import uuid
@@ -114,7 +115,11 @@ def _fetch_schedule_month(
             "Schedule parser failed for %s/%s (%s) — using librus-apix",
             month, year, err,
         )
-    return get_schedule(client, month, year, False), True
+    # Ta sama odpowiedz trafia do biblioteki — bez drugiego zapytania do Librusa.
+    replay = SimpleNamespace(
+        SCHEDULE_URL=client.SCHEDULE_URL, post=lambda *_a, **_k: response
+    )
+    return get_schedule(replay, month, year, False), True
 
 
 def _fetch_timetable_week(
@@ -137,7 +142,11 @@ def _fetch_timetable_week(
             "Timetable parser failed for week of %s (%s) — using librus-apix",
             monday.date(), err,
         )
-    return get_timetable(client, monday), True
+    # Ta sama odpowiedz trafia do biblioteki — bez drugiego zapytania do Librusa.
+    replay = SimpleNamespace(
+        TIMETABLE_URL=client.TIMETABLE_URL, post=lambda *_a, **_k: response
+    )
+    return get_timetable(replay, monday), True
 
 
 # Polskie nazwy dni tygodnia (date.weekday(): 0 = poniedzialek) — stala
@@ -1604,10 +1613,9 @@ class LibrusApiClient:
                 if only_exams and not is_exam:
                     continue
 
-                # librus-apix wstawia literal "unknown" gdy tooltip nie ma pola.
+                # Opis jest w `description`; w `details` nie trzymamy go drugi raz.
                 details = {
-                    k: v for k, v in data_dict.items()
-                    if v and v != "unknown"
+                    k: v for k, v in data_dict.items() if v and k != "Opis"
                 }
 
                 days_until = (event_date - today).days
@@ -1621,8 +1629,8 @@ class LibrusApiClient:
                     "link": getattr(event, "link", "") or "",
                     "day_label": event.day or "",
                     "weekday": _WEEKDAYS_PL[event_date.weekday()],
-                    "description": details.get("Opis", ""),
-                    "teacher": details.get("Nauczyciel", ""),
+                    "description": data_dict.get("Opis", ""),
+                    "teacher": data_dict.get("Nauczyciel", ""),
                     "details": details,
                     "lesson_number": event.number,
                     "href": event.href or "",

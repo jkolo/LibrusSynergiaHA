@@ -289,6 +289,7 @@ async def test_parse_error_falls_back_to_library_and_flags_the_cycle(hass, clien
         result = await client.async_get_timetable_events(weeks_ahead=1)
 
     fallback.assert_called_once()
+    assert client._client.post.call_count == 1  # bez drugiego zapytania
     assert result[0]["subject"] == "Matematyka / Historia"
     assert result[0]["struck"] is False  # biblioteka nie zna przekreslen
     # Cykl z fallbackiem nie wysyla zdarzen: dziedzina jest "czesciowa".
@@ -328,3 +329,16 @@ async def test_fallback_flag_resets_on_next_clean_cycle(hass, client):
     client._client.post.return_value.text = _week_html(monday, GROUPS)
     await client.async_get_timetable_events(weeks_ahead=1)
     assert client.take_partial() == set()
+
+
+async def test_fallback_replays_the_fetched_response_to_the_real_library(hass, client):
+    """Biblioteka dostaje te sama odpowiedz (bez drugiego POST)."""
+    html = _week_html(_this_monday(), LESSON_1)
+    client._client.post.return_value.text = html
+    with patch(
+        "custom_components.librus_apix.parse_week", side_effect=ParseError("x")
+    ):
+        result = await client.async_get_timetable_events(weeks_ahead=1)
+    assert client._client.post.call_count == 1
+    assert result[0]["subject"] == "Matematyka / Historia"  # parser biblioteki
+    assert client.take_partial() == {"timetable"}
