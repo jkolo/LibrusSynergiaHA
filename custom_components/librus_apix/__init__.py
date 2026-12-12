@@ -1075,12 +1075,18 @@ class LibrusApiClient:
         return await self._with_retry("student information", get_student_information)
 
     async def async_get_schedule_events(
-        self, months_ahead: int = 2, only_exams: bool = True
+        self,
+        months_ahead: int = 2,
+        only_exams: bool = True,
+        previous: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]] | None:
         """Pobierz wydarzenia z terminarza Librusa.
 
         Args:
             months_ahead: Ile miesiecy w przod pobrac (1 = tylko biezacy, 2 = + nastepny).
+            previous: Poprzednia lista (cache). Dla miesiaca, ktory sie nie
+                pobral, wstawiamy z niej wpisy z tego miesiaca; None wracamy
+                dopiero gdy nie udal sie zaden miesiac.
             only_exams: True = zwroc tylko sprawdziany/kartkowki (default, backwards compat).
                 False = zwroc cały terminarz (sprawdziany, dni wolne, swieta, etc.) z polami
                 `is_exam` i `is_day_off` na kazdym evencie.
@@ -1113,6 +1119,7 @@ class LibrusApiClient:
 
         def _work(client: Client) -> list[dict[str, Any]]:
             events_raw: list[tuple[int, int, int, Any]] = []
+            failed_months: list[tuple[int, int]] = []
             for idx, (month, year) in enumerate(month_year_pairs):
                 if idx > 0:
                     # Human-like pause between consecutive month fetches
@@ -1126,6 +1133,7 @@ class LibrusApiClient:
                     _LOGGER.debug(
                         "Schedule fetch failed for %d/%d: %s", month, year, ex
                     )
+                    failed_months.append((month, year))
                     continue
                 # result: DefaultDict[int, List[Event]] — klucz = dzien miesiaca
                 for day_num, day_events in result.items():
@@ -1218,6 +1226,21 @@ class LibrusApiClient:
                     "event_type": event_type,
                 })
 
+            if failed_months and len(failed_months) == len(month_year_pairs):
+                raise RuntimeError("schedule: every month failed")
+            # Nieudany miesiac: wpisy z poprzedniej listy z tego miesiaca.
+            for month, year in failed_months:
+                prefix = f"{year:04d}-{month:02d}-"
+                for old in previous or []:
+                    old_date = old.get("date", "")
+                    if not old_date.startswith(prefix) or old_date < today.isoformat():
+                        continue
+                    if only_exams and not old.get("is_exam"):
+                        continue
+                    kept = dict(old)
+                    kept["days_until"] = (_date.fromisoformat(old_date) - today).days
+                    upcoming.append(kept)
+
             upcoming.sort(key=lambda e: (e["date"], e.get("hour") or ""))
             return upcoming
 
@@ -1306,12 +1329,17 @@ class LibrusApiClient:
         return await self._with_retry("homework", _work)
 
     async def async_get_timetable_events(
-        self, weeks_ahead: int = 2
+        self,
+        weeks_ahead: int = 2,
+        previous: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]] | None:
         """Pobierz plan lekcji z Librusa (timetable).
 
         Args:
             weeks_ahead: Ile tygodni w przod pobrac (1 = tylko biezacy).
+            previous: Poprzednia lista (cache). Dla tygodnia, ktory sie nie
+                pobral, wstawiamy z niej lekcje z tego tygodnia; None wracamy
+                dopiero gdy nie udal sie zaden tydzien.
 
         Returns:
             Lista dictow z polami: subject, teacher, classroom, date (YYYY-MM-DD),
@@ -1324,6 +1352,7 @@ class LibrusApiClient:
 
         def _work(client: Client) -> list[dict[str, Any]]:
             lessons: list[dict[str, Any]] = []
+            failed_weeks: list[_date] = []
             for week_offset in range(weeks_ahead):
                 if week_offset > 0:
                     # Human-like pause between consecutive week fetches.
@@ -1338,6 +1367,7 @@ class LibrusApiClient:
                     _LOGGER.debug(
                         "Timetable fetch failed for %s: %s", target_monday, ex
                     )
+                    failed_weeks.append(target_monday)
                     continue
                 # week to List[List[Period]] - lista dni, kazdy dzien lista lekcji
                 for day_periods in week:
@@ -1357,6 +1387,16 @@ class LibrusApiClient:
                             })
                         except AttributeError:
                             continue
+
+            if failed_weeks and len(failed_weeks) == weeks_ahead:
+                raise RuntimeError("timetable: every week failed")
+            # Nieudany tydzien: lekcje z poprzedniej listy z tego tygodnia.
+            for week_monday in failed_weeks:
+                first, last = week_monday.isoformat(), (week_monday + timedelta(days=6)).isoformat()
+                lessons.extend(
+                    dict(old) for old in previous or []
+                    if first <= old.get("date", "") <= last
+                )
 
             lessons.sort(key=lambda l: (l["date"], l.get("time_from") or ""))
             return lessons

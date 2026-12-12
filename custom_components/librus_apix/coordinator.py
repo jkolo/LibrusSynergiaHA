@@ -479,10 +479,13 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Fetch the full schedule once: sensor.zapowiedzi uses only
                 # exam events, calendar.terminarz uses everything.
                 "schedule": lambda: self.client.async_get_schedule_events(
-                    months_ahead=2, only_exams=False
+                    months_ahead=2,
+                    only_exams=False,
+                    previous=(self.data or {}).get("schedule"),
                 ),
                 "timetable": lambda: self.client.async_get_timetable_events(
-                    weeks_ahead=4
+                    weeks_ahead=4,
+                    previous=(self.data or {}).get("timetable"),
                 ),
                 "attendance": self.client.async_get_attendance,
                 "announcements": self.client.async_get_announcements,
@@ -672,6 +675,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 for subject, subject_grades in grades_by_subject.items()
             }
 
+            # Nieudane pobranie sekcji (None) zostawia jej poprzednie dane;
+            # [] to poprawny wynik i je nadpisuje.
+            def _keep(new: Any, key: str) -> Any:
+                return new if new is not None else prev_data.get(key, [])
+
             # Delta fetch: messages contains only NEW entries. Merge with
             # previously cached ones (deduplicated by href) so the full inbox
             # history is preserved across syncs.
@@ -681,20 +689,23 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             old_msgs = [m for m in prev_messages if m.get("href") not in new_hrefs]
             merged_messages = new_msgs + old_msgs
             annotated_messages = self._annotate_messages(merged_messages)
-            exams_list = upcoming_exams if upcoming_exams is not None else []
-
-            attendance_list = attendance if attendance is not None else []
-            announcements_list = announcements if announcements is not None else []
+            exams_list = _keep(upcoming_exams, "upcoming_exams")
+            schedule_list = _keep(schedule_all, "schedule")
+            attendance_list = _keep(attendance, "attendance")
+            announcements_list = _keep(announcements, "announcements")
 
             result = {
-                "student_info": student_info,
+                "student_info": (
+                    student_info if student_info is not None
+                    else prev_data.get("student_info")
+                ),
                 "grades": grades,
                 "grades_by_subject": grades_by_subject,
                 "messages": annotated_messages,
                 "upcoming_exams": exams_list,
-                "schedule": schedule_all if schedule_all is not None else [],
+                "schedule": schedule_list,
                 "timetable": _attach_topics(
-                    timetable if timetable is not None else [], topics_list
+                    _keep(timetable, "timetable"), topics_list
                 ),
                 "attendance": attendance_list,
                 "attendance_frequency": attendance_frequency,
@@ -727,7 +738,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._enqueue_events(
                     annotated_messages, grades, exams_list,
                     announcements_list, attendance_list,
-                    homework_list, result["schedule"], notes_list,
+                    homework_list, schedule_list, notes_list,
                     behavior_data,
                 )
 
