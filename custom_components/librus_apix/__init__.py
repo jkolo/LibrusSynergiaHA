@@ -62,6 +62,7 @@ from .const import (
     SERVICE_RESTORE_MESSAGE_NOTIFICATION,
 )
 from .coordinator import LibrusDataUpdateCoordinator
+from .grade_values import parse_grade_value
 from .humanize import build_headers, pick_user_agent
 
 T = TypeVar("T")
@@ -448,19 +449,6 @@ def _parse_behavior(html: str) -> dict[str, Any] | None:
     if result["points_start"] is not None or result["entries"]:
         result["system"] = "points"
     return result
-
-
-def _grade_numeric_value(grade: str) -> float | None:
-    """Numeric value of a Polish grade ('4+' → 4.5, '3-' → 2.75), else None."""
-    grade = grade.strip()
-    if not grade or not grade[0].isdigit():
-        return None
-    value = float(grade[0])
-    if "+" in grade[1:]:
-        value += 0.5
-    elif "-" in grade[1:]:
-        value -= 0.25
-    return value
 
 
 _COMPLETED_PAGE_SIZE = 15
@@ -1102,10 +1090,12 @@ class LibrusApiClient:
                         _desc_raw = getattr(grade, "desc", "") or ""
                         _parsed = _parse_descriptive_desc(_desc_raw)
                         counts, weight = _tooltip_counts_and_weight(_desc_raw)
+                        scale, percent = parse_grade_value(grade.grade)
                         all_grades.append({
                             "subject": subject,
                             "grade": grade.grade,
-                            "value": _grade_numeric_value(grade.grade),
+                            "value": scale,
+                            "percent": percent,
                             "counts": counts,
                             "weight": weight,
                             "date": grade.date,
