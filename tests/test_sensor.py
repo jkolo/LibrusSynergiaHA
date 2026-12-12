@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 
 import pytest
 
@@ -34,6 +35,25 @@ from custom_components.librus_apix.sensor import (
     _val_schedule_count,
     _val_unread_count,
 )
+
+
+TODAY = date(2026, 9, 30)
+
+
+@pytest.fixture(autouse=True)
+def _frozen_today(freezer):
+    """Sensory licza "dzis" przy odczycie — zamrazamy je na stala date."""
+    from homeassistant.util import dt as dt_util
+
+    previous = dt_util.DEFAULT_TIME_ZONE
+    dt_util.set_default_time_zone(dt_util.get_time_zone("Europe/Warsaw"))
+    freezer.move_to("2026-09-30 12:00:00+02:00")
+    yield
+    dt_util.set_default_time_zone(previous)
+
+
+def _iso(days: int) -> str:
+    return (TODAY + timedelta(days=days)).isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -234,10 +254,23 @@ class TestValNextExam:
     def test_returns_days_until_of_first_exam(self):
         # upcoming_exams is sorted ascending by date in coordinator.
         data = {"upcoming_exams": [
-            {"days_until": 2, "subject": "Mat", "title": "Funkcje", "date": "2026-04-17"},
-            {"days_until": 5, "subject": "Pol", "title": "Lalka", "date": "2026-04-20"},
+            {"subject": "Mat", "title": "Funkcje", "date": _iso(2)},
+            {"subject": "Pol", "title": "Lalka", "date": _iso(5)},
         ]}
         assert _val_next_exam(data) == 2
+
+    def test_skips_past_exams_and_recomputes_after_midnight(self, freezer):
+        data = {"upcoming_exams": [
+            {"subject": "Mat", "title": "Funkcje", "date": _iso(0)},
+            {"subject": "Pol", "title": "Lalka", "date": _iso(3)},
+        ]}
+        assert _val_next_exam(data) == 0
+        freezer.move_to("2026-10-01 00:00:10+02:00")
+        assert _val_next_exam(data) == 2
+        assert _attrs_next_exam(data)["title"] == "Lalka"
+        freezer.move_to("2026-10-04 00:00:10+02:00")
+        assert _val_next_exam(data) is None
+        assert _attrs_next_exam(data) == {}
 
 
 class TestAttrsNextExam:
@@ -246,23 +279,24 @@ class TestAttrsNextExam:
 
     def test_returns_full_exam_context(self):
         data = {"upcoming_exams": [
-            {"days_until": 2, "subject": "Mat", "title": "Funkcje",
-             "category": "Sprawdzian", "date": "2026-04-17", "hour": "10:30"},
+            {"subject": "Mat", "title": "Funkcje",
+             "category": "Sprawdzian", "date": _iso(2), "hour": "10:30"},
         ]}
         attrs = _attrs_next_exam(data)
         assert attrs["subject"] == "Mat"
         assert attrs["title"] == "Funkcje"
         assert attrs["category"] == "Sprawdzian"
-        assert attrs["date"] == "2026-04-17"
+        assert attrs["date"] == _iso(2)
         assert attrs["hour"] == "10:30"
 
 
 def _sched(**kw):
+    days = kw.pop("days_until", 2)
     base = {
-        "date": "2026-10-02", "weekday": "piątek", "title": "Sprawdzian",
+        "date": _iso(days), "weekday": "piątek", "title": "Sprawdzian",
         "subject": "matematyka", "category": "Sprawdzian", "description": "",
         "teacher": "", "hour": "", "lesson_number": 3, "event_type": "exam",
-        "is_exam": True, "is_day_off": False, "days_until": 2,
+        "is_exam": True, "is_day_off": False,
         "day_label": "2", "href": "terminarz/szczegoly/1",
         "details": {"Opis": "x"},
     }
@@ -272,6 +306,22 @@ def _sched(**kw):
 
 class TestScheduleSensor:
     """sensor.terminarz zastępuje sensor.zapowiedzi (v4.0, BREAKING)."""
+
+    def test_past_days_are_filtered_and_days_until_follows_midnight(self, freezer):
+        data = {"schedule": [
+            _sched(days_until=-3, title="Stary"),
+            _sched(days_until=0, title="Dzis"),
+            _sched(days_until=2, title="Za dwa"),
+        ]}
+        assert _val_schedule_count(data) == 2
+        events = _attrs_schedule(data)["events"]
+        assert [(e["title"], e["days_until"]) for e in events] == [
+            ("Dzis", 0), ("Za dwa", 2),
+        ]
+        freezer.move_to("2026-10-01 00:00:10+02:00")
+        events = _attrs_schedule(data)["events"]
+        assert [(e["title"], e["days_until"]) for e in events] == [("Za dwa", 1)]
+        assert _attrs_schedule(data)["exams_in_3_days"] == 1
 
     def test_state_is_count_of_all_events(self):
         data = {"schedule": [_sched(), _sched(event_type="day_off", is_exam=False)]}
@@ -326,13 +376,13 @@ class TestScheduleSensor:
         """Produkcja: ~20 dziennych wpisów „wakat matematyka” przed
         sprawdzianem — przycinanie od końca wypchnęłoby go z listy."""
         filler = [
-            _sched(date=f"2026-10-{d:02d}", event_type="teacher_absence",
+            _sched(event_type="teacher_absence",
                    is_exam=False, description="x" * 140, days_until=d)
             for d in range(1, 29)
         ] * 3
-        exam = _sched(date="2026-11-20", days_until=40, description="Sprawdzian")
-        reading = _sched(date="2026-11-25", event_type="reading", is_exam=False,
-                         days_until=45, description="Lektury - Katarynka")
+        exam = _sched(days_until=30, description="Sprawdzian")
+        reading = _sched(event_type="reading", is_exam=False,
+                         days_until=31, description="Lektury - Katarynka")
         attrs = _attrs_schedule({"schedule": filler + [exam, reading]})
 
         types = [e["event_type"] for e in attrs["events"]]
@@ -349,15 +399,27 @@ class TestScheduleSensor:
         assert attrs["events_truncated"] is False
 
 
-def _hw(subject="Matematyka", days_until=2, due="2026-10-02"):
+def _hw(subject="Matematyka", days_until=2, due="auto"):
+    if due == "auto":
+        due = _iso(days_until)
     return {
         "subject": subject, "category": "Zadanie domowe", "teacher": "Anna",
         "topic": "Funkcje", "task_date": "2026-09-25", "due_date": due,
-        "due_date_raw": f"{due} piątek", "days_until": days_until, "href": "9",
+        "due_date_raw": f"{due} piątek", "href": "9",
     }
 
 
 class TestHomeworkSensor:
+    def test_past_due_filtered_and_windows_follow_midnight(self, freezer):
+        data = {"homework": [_hw(days_until=-1), _hw(days_until=2), _hw(days_until=9)]}
+        assert _val_homework_count(data) == 2
+        assert _attrs_homework(data)["due_in_3_days"] == 1
+        freezer.move_to("2026-10-03 00:00:10+02:00")
+        attrs = _attrs_homework(data)
+        assert attrs["count"] == 1
+        assert attrs["due_in_3_days"] == 0
+        assert attrs["homework"][0]["days_until"] == 6
+
     def test_state_is_count(self):
         assert _val_homework_count({"homework": [_hw(), _hw()]}) == 2
         assert _val_homework_count({}) == 0
@@ -376,7 +438,8 @@ class TestHomeworkSensor:
         assert attrs["due_in_7_days"] == 2
         item = attrs["homework"][0]
         assert item["subject"] == "Matematyka"
-        assert item["due_date"] == "2026-10-02"
+        assert item["due_date"] == _iso(1)
+        assert item["days_until"] == 1
         assert "href" not in item
         assert "due_date_raw" not in item
 

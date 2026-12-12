@@ -128,7 +128,21 @@ async def test_schedule_failed_month_filled_from_previous(hass, client):
     assert "Sprawdzian" in titles               # z cache dla nieudanego miesiaca
     assert "Stare" not in titles                # cache tylko dla nieudanych zakresow
     kept = next(e for e in result if e["title"] == "Sprawdzian")
-    assert kept["days_until"] == (nxt + timedelta(days=3) - today).days
+    assert kept["date"] == (nxt + timedelta(days=3)).isoformat()
+
+
+async def test_schedule_keeps_past_days_of_current_month(hass, client):
+    from custom_components.librus_apix.time_utils import today as ha_today
+    today = ha_today()
+    event = Event(
+        title="Wczoraj", subject="m", data={}, day="1", number=1, hour="unknown",
+        href="terminarz/szczegoly/9",
+    )
+    schedule = defaultdict(list)
+    schedule[1].append(event)
+    with patch("custom_components.librus_apix._fetch_schedule_month", return_value=(schedule, False)):
+        result = await client.async_get_schedule_events(months_ahead=1, only_exams=False)
+    assert [e["date"] for e in result] == [today.replace(day=1).isoformat()]
 
 
 async def test_schedule_all_months_failed_returns_none(hass, client):

@@ -43,10 +43,12 @@ from .const import (
     SCAN_INTERVAL,
 )
 from .grade_corrections import link_grade_corrections
+from .time_utils import days_until, schedule_months_ahead, today as _today
 from .humanize import (
     is_school_day,
     jitter_pause_seconds,
     next_run_delay,
+    next_school_start,
     random_endpoint_order,
 )
 
@@ -232,7 +234,7 @@ def _mark_days_off(
 
 def _past_days_off(timetable: list[dict] | None) -> set[str]:
     """Daty minionych dni oznaczonych `day_off` w poprzednim planie."""
-    today = date.today().isoformat()
+    today = _today().isoformat()
     return {
         p["date"] for p in timetable or []
         if p.get("day_off") and p.get("date") and p["date"] < today
@@ -243,7 +245,7 @@ def _is_recent(date_str: str) -> bool:
     """Return True if `date_str` parses to today or yesterday."""
     if not date_str:
         return False
-    yesterday = date.today() - timedelta(days=1)
+    yesterday = _today() - timedelta(days=1)
     for fmt in (
         "%d.%m.%Y %H:%M:%S",
         "%d.%m.%Y %H:%M",
@@ -496,6 +498,9 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 OPT_OFF_SCHOOL_MULTIPLIER, DEFAULT_OFF_SCHOOL_MULTIPLIER
             )
             jitter = opts.get(OPT_JITTER, DEFAULT_JITTER)
+            school_start = (
+                None if school_day_now else next_school_start(now, schedule)
+            )
         else:
             # Legacy mode — fixed cadence, no jitter, no quiet hours, no
             # off-school slowdown. Useful for debugging or when the user
@@ -504,6 +509,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             quiet = None
             multiplier = 1.0
             jitter = 0.0
+            school_start = None
 
         base = opts.get(OPT_BASE_MINUTES, DEFAULT_BASE_MINUTES)
         delay = next_run_delay(
@@ -514,6 +520,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             is_school_day_now=school_day_now,
             off_school_multiplier=multiplier,
             now=now,
+            next_school_start=school_start,
         )
         # Po pierwszym odrzuceniu hasla nastepna proba w oknie backoffu, nie
         # za pelny interwal — prawdziwie zmienione haslo nie czeka godzinami.
@@ -527,6 +534,15 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_next = async_call_later(
             self.hass, delay, self._scheduled_refresh
         )
+
+    @callback
+    def midnight_tick(self, _now: datetime) -> None:
+        """Polnoc w strefie HA: encje przeliczaja "dzis" z danych, bez pobierania.
+
+        `days_until`, liczniki "za N dni" i filtry minionych wpisow sa liczone
+        przy odczycie, wiec wystarczy powiadomic encje.
+        """
+        self.async_update_listeners()
 
     async def _scheduled_refresh(self, _now) -> None:
         """Async callback fired by async_call_later — refresh + reschedule."""
@@ -598,7 +614,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Fetch the full schedule once: sensor.zapowiedzi uses only
                 # exam events, calendar.terminarz uses everything.
                 "schedule": lambda: self.client.async_get_schedule_events(
-                    months_ahead=2,
+                    months_ahead=schedule_months_ahead(),
                     only_exams=False,
                     previous=(self.data or {}).get("schedule"),
                 ),
@@ -654,8 +670,15 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             messages = results["messages"]
             schedule_all = results["schedule"]
+            # `schedule` zawiera tez minione dni biezacego miesiaca; sprawdziany
+            # dla next_exam/new_exam sa tylko od dzis (sensory dodatkowo
+            # odsiewaja je o polnocy, bez pobrania).
+            today_iso = _today().isoformat()
             upcoming_exams = (
-                [e for e in schedule_all if e.get("is_exam")]
+                [
+                    e for e in schedule_all
+                    if e.get("is_exam") and e.get("date", "") >= today_iso
+                ]
                 if schedule_all is not None
                 else None
             )
@@ -1058,7 +1081,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "category": exam.get("category", ""),
                     "date": exam.get("date", ""),
                     "time": exam.get("hour", ""),
-                    "days_until": exam.get("days_until", 0),
+                    "days_until": days_until(exam.get("date")),
                 }
 
     def _emit_announcements(self, announcements: list[dict] | None) -> None:
@@ -1112,14 +1135,17 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "topic": hw.get("topic", ""),
                     "task_date": hw.get("task_date", ""),
                     "due_date": hw.get("due_date"),
-                    "days_until": hw.get("days_until"),
+                    "days_until": days_until(hw.get("due_date")),
                 }
 
     def _emit_schedule(self, schedule: list[dict] | None) -> None:
+        today_iso = _today().isoformat()
         for ev in schedule or []:
             ev_key = _schedule_key(ev)
             if ev_key not in self._seen_schedule_keys:
                 _add_lru(self._seen_schedule_keys, ev_key)
+                if ev.get("date", "") < today_iso:
+                    continue  # minione dni miesiaca to kontekst, nie nowosc
                 _LOGGER.debug(
                     "New schedule entry: %s %s (%s)",
                     ev.get("date"), ev.get("title"), ev.get("event_type"),
@@ -1135,7 +1161,7 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "time": ev.get("hour", ""),
                     "event_type": ev.get("event_type", "other"),
                     "is_exam": bool(ev.get("is_exam", False)),
-                    "days_until": ev.get("days_until", 0),
+                    "days_until": days_until(ev.get("date")),
                 }
 
     def _emit_notes(self, notes: list[dict] | None) -> None:

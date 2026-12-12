@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from custom_components.librus_apix.time_utils import today as _today
 from datetime import date, timedelta
 from unittest.mock import patch
 
@@ -102,23 +103,23 @@ class TestIsRecent:
         assert _is_recent("not a date") is False
 
     def test_today_polish_format(self):
-        today = date.today().strftime("%d.%m.%Y")
+        today = _today().strftime("%d.%m.%Y")
         assert _is_recent(today) is True
 
     def test_yesterday_polish_format(self):
-        yesterday = (date.today() - timedelta(days=1)).strftime("%d.%m.%Y")
+        yesterday = (_today() - timedelta(days=1)).strftime("%d.%m.%Y")
         assert _is_recent(yesterday) is True
 
     def test_two_days_ago_false(self):
-        old = (date.today() - timedelta(days=2)).strftime("%d.%m.%Y")
+        old = (_today() - timedelta(days=2)).strftime("%d.%m.%Y")
         assert _is_recent(old) is False
 
     def test_iso_format(self):
-        today = date.today().strftime("%Y-%m-%d")
+        today = _today().strftime("%Y-%m-%d")
         assert _is_recent(today) is True
 
     def test_with_time(self):
-        today = date.today().strftime("%d.%m.%Y 12:30")
+        today = _today().strftime("%d.%m.%Y 12:30")
         assert _is_recent(today) is True
 
 

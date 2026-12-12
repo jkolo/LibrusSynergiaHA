@@ -594,3 +594,64 @@ def test_schedule_new_event_types_have_tags(event_type, prefix):
         "date": "2026-11-28", "title": "Wpis", "subject": "", "event_type": event_type,
     })
     assert ev.summary.startswith(prefix)
+
+
+# ---------------------------------------------------------------------------
+# async_get_events: nakladanie przedzialow
+# ---------------------------------------------------------------------------
+
+
+class _Coord:
+    def __init__(self, data):
+        self.data = data
+
+
+def _calendar_with(data, cls):
+    cal = cls.__new__(cls)
+    cal.coordinator = _Coord(data)
+    return cal
+
+
+def _lesson_row(date, start, end, nr=3):
+    return {
+        "date": date, "time_from": start, "time_to": end, "subject": "Matematyka",
+        "teacher_and_classroom": "", "lesson_number": nr, "info": {},
+    }
+
+
+async def test_calendar_returns_lesson_in_progress_at_window_start(hass: HomeAssistant):
+    from custom_components.librus_apix.calendar import LibrusTimetableCalendar
+
+    tz = dt_util.DEFAULT_TIME_ZONE
+    cal = _calendar_with({"timetable": [_lesson_row("2026-10-05", "10:00", "10:45")]},
+                         LibrusTimetableCalendar)
+    # Okno zaczyna sie w trakcie lekcji.
+    events = await cal.async_get_events(
+        hass, datetime(2026, 10, 5, 10, 20, tzinfo=tz), datetime(2026, 10, 5, 23, 0, tzinfo=tz)
+    )
+    assert len(events) == 1
+    # Okno konczy sie przed startem lekcji i konczy dokladnie na jej poczatku: brak.
+    assert await cal.async_get_events(
+        hass, datetime(2026, 10, 5, 8, 0, tzinfo=tz), datetime(2026, 10, 5, 10, 0, tzinfo=tz)
+    ) == []
+    # Okno zaczyna sie dokladnie na koncu lekcji: brak.
+    assert await cal.async_get_events(
+        hass, datetime(2026, 10, 5, 10, 45, tzinfo=tz), datetime(2026, 10, 5, 12, 0, tzinfo=tz)
+    ) == []
+
+
+async def test_calendar_returns_all_day_event_overlapping_window(hass: HomeAssistant):
+    from custom_components.librus_apix.calendar import LibrusHomeworkCalendar
+
+    tz = dt_util.DEFAULT_TIME_ZONE
+    cal = _calendar_with(
+        {"homework": [_hw(due_date="2026-10-05")]}, LibrusHomeworkCalendar
+    )
+    # Okno w srodku dnia 5.10 przecina wpis calodzienny, chociaz jego start (00:00) jest przed oknem.
+    events = await cal.async_get_events(
+        hass, datetime(2026, 10, 5, 12, 0, tzinfo=tz), datetime(2026, 10, 5, 13, 0, tzinfo=tz)
+    )
+    assert len(events) == 1
+    assert await cal.async_get_events(
+        hass, datetime(2026, 10, 6, 0, 0, tzinfo=tz), datetime(2026, 10, 7, 0, 0, tzinfo=tz)
+    ) == []

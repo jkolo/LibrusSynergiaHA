@@ -26,7 +26,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_change
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 from librus_apix import urls as librus_urls
@@ -69,6 +69,7 @@ from .grade_values import POINT_RANGE_RE, parse_grade_value
 from .humanize import build_headers, pick_user_agent
 from .schedule_parser import clean_details, parse_month, substitution_subject
 from .schedule_types import EXAM_TYPES, classify_event, is_day_off_type
+from .time_utils import today as _today
 from .timetable_parser import parse_week, week_param
 
 T = TypeVar("T")
@@ -1536,7 +1537,7 @@ class LibrusApiClient:
         only_exams: bool = True,
         previous: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]] | None:
-        """Pobierz wydarzenia z terminarza Librusa.
+        """Pobierz wydarzenia z terminarza Librusa (od 1. dnia biezacego miesiaca).
 
         Args:
             months_ahead: Ile miesiecy w przod pobrac (1 = tylko biezacy, 2 = + nastepny).
@@ -1551,7 +1552,7 @@ class LibrusApiClient:
             Lista dictow z polami: title, subject, category, date (YYYY-MM-DD),
             hour, day, href, days_until, is_exam, is_day_off.
         """
-        today = _date.today()
+        today = _today()
 
         # Pobierz schedule dla biezacego + nastepnych miesiecy
         month_year_pairs: list[tuple[int, int]] = []
@@ -1596,9 +1597,6 @@ class LibrusApiClient:
                 except ValueError:
                     continue
 
-                if event_date < today:
-                    continue  # przeszle pomijamy
-
                 # Zastepstwo: przedmiot z konca tytulu (takze po sciezce awaryjnej).
                 subject = substitution_subject(event.subject, event.title)
                 # Szczegoly tooltipu bez "unknown", z wieloliniowym Opis.
@@ -1623,7 +1621,6 @@ class LibrusApiClient:
                     k: v for k, v in data_dict.items() if v and k != "Opis"
                 }
 
-                days_until = (event_date - today).days
                 upcoming.append({
                     "title": event.title,
                     "subject": subject,
@@ -1639,7 +1636,6 @@ class LibrusApiClient:
                     "details": details,
                     "lesson_number": event.number,
                     "href": event.href or "",
-                    "days_until": days_until,
                     "is_exam": is_exam,
                     "is_day_off": is_day_off,
                     "event_type": event_type,
@@ -1654,13 +1650,11 @@ class LibrusApiClient:
                 prefix = f"{year:04d}-{month:02d}-"
                 for old in previous or []:
                     old_date = old.get("date", "")
-                    if not old_date.startswith(prefix) or old_date < today.isoformat():
+                    if not old_date.startswith(prefix):
                         continue
                     if only_exams and not old.get("is_exam"):
                         continue
-                    kept = dict(old)
-                    kept["days_until"] = (_date.fromisoformat(old_date) - today).days
-                    upcoming.append(kept)
+                    upcoming.append(dict(old))
 
             upcoming.sort(key=lambda e: (e["date"], e.get("hour") or ""))
             return upcoming
@@ -1680,7 +1674,7 @@ class LibrusApiClient:
         Returns:
             Lista dictow od najnowszego dnia, w dniu po numerze lekcji.
         """
-        today = _date.today()
+        today = _today()
         form = {
             "data1": (today - timedelta(days=days)).isoformat(),
             "data2": today.isoformat(),
@@ -1725,7 +1719,7 @@ class LibrusApiClient:
             days_until, href —
             posortowana po due_date (None na koncu).
         """
-        today = _date.today()
+        today = _today()
         date_from = today.isoformat()
         date_to = (today + timedelta(days=days_ahead)).isoformat()
 
@@ -1744,7 +1738,6 @@ class LibrusApiClient:
                     "task_date": task.isoformat() if task else hw.task_date,
                     "due_date": due.isoformat() if due else None,
                     "due_date_raw": hw.completion_date,
-                    "days_until": (due - today).days if due else None,
                     "href": hw.href,
                 })
             result.sort(key=lambda h: (h["due_date"] is None, h["due_date"] or ""))
@@ -1770,7 +1763,7 @@ class LibrusApiClient:
             time_from (HH:MM), time_to (HH:MM), weekday, lesson_number, info.
             None jesli blad.
         """
-        today = _date.today()
+        today = _today()
         # Najblizszy poniedzialek (lub dzisiaj jesli to poniedzialek)
         monday = today - timedelta(days=today.weekday())
 
@@ -2429,6 +2422,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: LibrusConfigEntry) -> bo
         # already populated from the first refresh — schedule_next_refresh
         # reads is_school_day(today, schedule) to slow down on holidays.
         coordinator.schedule_next_refresh()
+
+    # Oba warianty startu (cache i pierwszy refresh) maja ten sam tick polnocy.
+    entry.async_on_unload(
+        async_track_time_change(
+            hass, coordinator.midnight_tick, hour=0, minute=0, second=5
+        )
+    )
 
     entry.runtime_data = LibrusRuntimeData(client=client, coordinator=coordinator)
 

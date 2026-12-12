@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from custom_components.librus_apix import LibrusApiClient, _parse_completed_lessons
+from custom_components.librus_apix.time_utils import today
 
 
 def _row(day, nr, subject_teacher, topic, etablica=True):
@@ -96,8 +97,8 @@ async def test_fetch_stops_on_short_page_and_sorts(hass, client) -> None:
         ("2026-10-06", 1), ("2026-10-06", 2),
     ]
     data = client._client.post.call_args_list[0].kwargs["data"]
-    assert data["data2"] == date.today().isoformat()
-    assert data["data1"] == (date.today() - timedelta(days=7)).isoformat()
+    assert data["data2"] == today().isoformat()
+    assert data["data1"] == (today() - timedelta(days=7)).isoformat()
 
 
 async def test_fetch_stops_when_librus_repeats_last_page(hass, client) -> None:
@@ -162,7 +163,7 @@ async def test_expired_session_reauthenticates(hass, client) -> None:
 
 from custom_components.librus_apix.coordinator import LibrusDataUpdateCoordinator  # noqa: E402
 
-TODAY = date.today().isoformat()
+TODAY = today().isoformat()
 TOPIC = {
     "date": TODAY, "lesson_number": 3, "subject": "Matematyka",
     "teacher": "J. Kowalska", "substitute": "", "topic": "Równania liniowe",
@@ -229,7 +230,8 @@ from custom_components.librus_apix.sensor import (  # noqa: E402
 
 
 def test_sensor_counts_today_and_latest_topic_per_subject() -> None:
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    yesterday = (today() - timedelta(days=1)).isoformat()
+    TOPIC = dict(globals()["TOPIC"], date=today().isoformat())
     topics = [
         TOPIC,
         dict(TOPIC, lesson_number=4, subject="Fizyka", topic="Ruch"),

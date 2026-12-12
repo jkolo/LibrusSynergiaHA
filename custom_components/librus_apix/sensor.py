@@ -25,6 +25,7 @@ from homeassistant.util import slugify
 from .coordinator import _BEHAVIOR_GRADE_FIELDS, LibrusDataUpdateCoordinator
 from .entity import LibrusBaseEntity
 from .grade_values import parse_grade_value
+from .time_utils import days_until, today as _today
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -229,8 +230,16 @@ _SCHEDULE_EVENTS_BUDGET = 12_000
 _SCHEDULE_DESCRIPTION_MAX = 150
 
 
+def _upcoming(items: list[dict[str, Any]], field: str = "date") -> list[dict[str, Any]]:
+    """Wpisy od dzis wlacznie (bez daty = zostaja). Dane trzymaja tez dni minione,
+    a "dzis" zmienia sie o polnocy bez nowego pobrania — filtr przy odczycie."""
+    today_iso = _today().isoformat()
+    return [i for i in items if not i.get(field) or i[field] >= today_iso]
+
+
 def _compact_schedule_event(e: dict[str, Any]) -> dict[str, Any]:
     view = {k: e.get(k) for k in _SCHEDULE_ATTR_FIELDS}
+    view["days_until"] = days_until(e.get("date"))
     desc = view.get("description") or ""
     if len(desc) > _SCHEDULE_DESCRIPTION_MAX:
         view["description"] = desc[: _SCHEDULE_DESCRIPTION_MAX - 1] + "…"
@@ -238,12 +247,17 @@ def _compact_schedule_event(e: dict[str, Any]) -> dict[str, Any]:
 
 
 def _val_schedule_count(data: dict[str, Any]) -> StateType:
-    """Number of upcoming schedule (terminarz) entries."""
-    return len(data.get("schedule") or [])
+    """Number of upcoming (from today) schedule (terminarz) entries."""
+    return len(_upcoming(data.get("schedule") or []))
+
+
+def _within(iso: str | None, days: int) -> bool:
+    delta = days_until(iso)
+    return delta is not None and 0 <= delta <= days
 
 
 def _attrs_schedule(data: dict[str, Any]) -> dict[str, Any]:
-    events = data.get("schedule") or []
+    events = _upcoming(data.get("schedule") or [])
     exams = [e for e in events if e.get("is_exam")]
     by_type: dict[str, int] = {}
     for e in events:
@@ -274,9 +288,9 @@ def _attrs_schedule(data: dict[str, Any]) -> dict[str, Any]:
         "events_truncated": len(shown) < len(events),
         "count": len(events),
         "by_type": by_type,
-        "exams_in_3_days": sum(1 for e in exams if e.get("days_until", 99) <= 3),
-        "exams_in_7_days": sum(1 for e in exams if e.get("days_until", 99) <= 7),
-        "exams_in_14_days": sum(1 for e in exams if e.get("days_until", 99) <= 14),
+        "exams_in_3_days": sum(1 for e in exams if _within(e.get("date"), 3)),
+        "exams_in_7_days": sum(1 for e in exams if _within(e.get("date"), 7)),
+        "exams_in_14_days": sum(1 for e in exams if _within(e.get("date"), 14)),
         "exams_total": len(exams),
     }
 
@@ -293,7 +307,7 @@ def _short_topic(topic: str) -> str:
 
 def _val_lesson_topics(data: dict[str, Any]) -> StateType:
     """Liczba dzisiejszych zrealizowanych lekcji."""
-    today = date.today().isoformat()
+    today = _today().isoformat()
     return sum(1 for l in data.get("lesson_topics") or [] if l.get("date") == today)
 
 
@@ -405,25 +419,26 @@ _HOMEWORK_ATTR_FIELDS = (
 
 
 def _val_homework_count(data: dict[str, Any]) -> StateType:
-    """Number of homework items due in the fetched window (30 days)."""
-    return len(data.get("homework") or [])
+    """Number of homework items due from today in the fetched window (30 days)."""
+    return len(_upcoming(data.get("homework") or [], "due_date"))
 
 
 def _attrs_homework(data: dict[str, Any]) -> dict[str, Any]:
-    items = data.get("homework") or []
+    items = _upcoming(data.get("homework") or [], "due_date")
     by_subject: dict[str, int] = {}
     for h in items:
         subj = h.get("subject", "")
         by_subject[subj] = by_subject.get(subj, 0) + 1
 
     def _due_within(days: int) -> int:
-        return sum(
-            1 for h in items
-            if h.get("days_until") is not None and h["days_until"] <= days
-        )
+        return sum(1 for h in items if _within(h.get("due_date"), days))
 
     return {
-        "homework": [{k: h.get(k) for k in _HOMEWORK_ATTR_FIELDS} for h in items],
+        "homework": [
+            {**{k: h.get(k) for k in _HOMEWORK_ATTR_FIELDS},
+             "days_until": days_until(h.get("due_date"))}
+            for h in items
+        ],
         "count": len(items),
         "by_subject": by_subject,
         "due_in_3_days": _due_within(3),
@@ -488,14 +503,14 @@ def _attrs_latest_message(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _val_next_exam(data: dict[str, Any]) -> StateType:
-    exams = data.get("upcoming_exams") or []
+    exams = _upcoming(data.get("upcoming_exams") or [])
     if not exams:
         return None
-    return exams[0].get("days_until")
+    return days_until(exams[0].get("date"))
 
 
 def _attrs_next_exam(data: dict[str, Any]) -> dict[str, Any]:
-    exams = data.get("upcoming_exams") or []
+    exams = _upcoming(data.get("upcoming_exams") or [])
     if not exams:
         return {}
     e = exams[0]

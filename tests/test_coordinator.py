@@ -548,7 +548,8 @@ async def test_homework_in_data_and_first_run_seeds_only(
     assert coordinator.consume_pending_event("new_schedule_event") is None
 
 
-async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client):
+async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client, set_now):
+    set_now("2026-09-30 12:00:00")
     fake_client.async_get_homework = AsyncMock(return_value=[_homework()])
     coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
     await coordinator.async_refresh()
@@ -568,11 +569,12 @@ async def test_new_homework_enqueues_event(hass: HomeAssistant, fake_client):
         "topic": "Funkcje",
         "task_date": "2026-09-25",
         "due_date": "2026-10-03",
-        "days_until": 7,
+        "days_until": 3,
     }
 
 
-async def test_new_schedule_event_enqueues_event(hass: HomeAssistant, fake_client):
+async def test_new_schedule_event_enqueues_event(hass: HomeAssistant, fake_client, set_now):
+    set_now("2026-09-30 12:00:00")
     coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
     await coordinator.async_refresh()
     await hass.async_block_till_done()
@@ -589,6 +591,23 @@ async def test_new_schedule_event_enqueues_event(hass: HomeAssistant, fake_clien
     assert payload["description"] == "Kraków"
     assert payload["event_type"] == "other"
     assert payload["date"] == "2026-10-05"
+    assert payload["days_until"] == 5
+
+
+async def test_past_schedule_entry_does_not_emit_event(hass: HomeAssistant, fake_client, set_now):
+    """Terminarz zawiera minione dni miesiaca — ich pojawienie sie to nie nowosc."""
+    set_now("2026-09-30 12:00:00")
+    coordinator = LibrusDataUpdateCoordinator(hass, fake_client)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    fake_client.async_get_schedule_events = AsyncMock(
+        return_value=[_schedule_event(date="2026-09-02")]
+    )
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert coordinator.consume_pending_event("new_schedule_event") is None
 
 
 async def test_homework_none_keeps_cached(hass: HomeAssistant, fake_client):
@@ -761,3 +780,25 @@ async def test_fallback_streak_is_broken_by_a_clean_cycle(
     assert ir.async_get(hass).async_get_issue(
         DOMAIN, coordinator._issue_id(ISSUE_PARSER_FALLBACK)
     ) is None
+
+
+async def test_weekend_refresh_lands_before_monday_morning(
+    hass: HomeAssistant, fake_client, set_now
+):
+    """Sobota wieczor + 12 h * mnoznik nie moze ominac poniedzialkowego poranka."""
+    import random as _random
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from homeassistant.util import dt as dt_util
+
+    set_now("2026-10-10 20:00:00")  # sobota
+    for seed in range(30):
+        coordinator = LibrusDataUpdateCoordinator(
+            hass, fake_client, rng=_random.Random(seed)
+        )
+        with patch("custom_components.librus_apix.coordinator.async_call_later") as call_later:
+            coordinator.schedule_next_refresh()
+        delay = call_later.call_args.args[1]
+        monday_7 = dt_util.now().replace(day=12, hour=7, minute=0, second=0, microsecond=0)
+        assert dt_util.now() + timedelta(seconds=delay) <= monday_7 + timedelta(minutes=15)

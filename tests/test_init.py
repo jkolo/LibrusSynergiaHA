@@ -181,3 +181,79 @@ async def test_setup_removes_obsolete_zapowiedzi_sensor(
     assert registry.async_get_entity_id(
         "sensor", DOMAIN, f"{mock_config_entry.entry_id}_terminarz"
     ) is not None
+
+
+async def _fire_next_midnight(hass: HomeAssistant) -> None:
+    from datetime import timedelta
+
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    now = dt_util.now()
+    midnight = (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=5, microsecond=0
+    )
+    async_fire_time_changed(hass, midnight)
+    await hass.async_block_till_done()
+
+
+async def test_midnight_tick_notifies_listeners_on_cache_start(
+    hass: HomeAssistant, mock_config_entry, mock_librus_client
+) -> None:
+    """Start z cache nie pobiera danych, a "dzis" mimo to musi sie przeliczyc."""
+    cached_data = {
+        "student_info": None, "grades": [], "messages": [], "grades_by_subject": {},
+        "upcoming_exams": [], "schedule": [], "timetable": [], "attendance": [],
+        "attendance_frequency": {}, "attendance_by_subject": {},
+        "announcements": [], "current_semester": 1,
+    }
+    with patch("custom_components.librus_apix.LibrusDataStore", autospec=True) as store_cls, patch(
+        "custom_components.librus_apix.coordinator.LibrusDataUpdateCoordinator._scheduled_refresh",
+        new=AsyncMock(),
+    ) as refresh:
+        store_cls.return_value.async_load = AsyncMock(return_value=LibrusCache(
+            data=cached_data, saved_at=dt_util.utcnow(),
+            seeded=frozenset(), version_changed=False,
+        ))
+        store_cls.return_value.async_save = AsyncMock()
+        mock_config_entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+
+        coordinator = mock_config_entry.runtime_data.coordinator
+        mock_librus_client.async_get_grades.assert_not_called()
+        calls = []
+        coordinator.async_add_listener(lambda: calls.append(1))
+        await _fire_next_midnight(hass)
+        assert calls  # tick powiadomil encje bez pobierania z Librusa
+        mock_librus_client.async_get_grades.assert_not_called()
+
+
+async def test_midnight_tick_notifies_listeners_after_first_refresh(
+    hass: HomeAssistant, mock_config_entry, mock_librus_client
+) -> None:
+    with patch(
+        "custom_components.librus_apix.coordinator.LibrusDataUpdateCoordinator._scheduled_refresh",
+        new=AsyncMock(),
+    ):
+        mock_config_entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = mock_config_entry.runtime_data.coordinator
+        calls = []
+        coordinator.async_add_listener(lambda: calls.append(1))
+        await _fire_next_midnight(hass)
+        assert calls
+
+
+async def test_midnight_tick_is_removed_on_unload(
+    hass: HomeAssistant, mock_config_entry, mock_librus_client
+) -> None:
+    mock_config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = mock_config_entry.runtime_data.coordinator
+    assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    with patch.object(coordinator, "async_update_listeners") as update:
+        await _fire_next_midnight(hass)
+    update.assert_not_called()

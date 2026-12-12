@@ -413,6 +413,13 @@ def _homework_to_calendar_event(raw: dict) -> CalendarEvent | None:
     )
 
 
+def _as_datetime(value: _date | datetime) -> datetime:
+    """Data calodzienna jako polnoc w strefie HA; datetime bez zmian."""
+    if isinstance(value, datetime):
+        return value
+    return datetime.combine(value, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+
 class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
     """Base class for Librus calendar entities."""
 
@@ -473,14 +480,10 @@ class LibrusBaseCalendar(LibrusBaseEntity, CalendarEntity):
             ev = self._convert(raw)
             if ev is None:
                 continue
-            event_start = ev.start
-            if isinstance(event_start, _date) and not isinstance(event_start, datetime):
-                event_dt = datetime.combine(event_start, time.min, tzinfo=dt_util.DEFAULT_TIME_ZONE)
-            else:
-                event_dt = event_start
-            if event_dt < start_date or event_dt > end_date:
-                continue
-            out.append(ev)
+            # Nakladanie przedzialow: trwajaca lekcja (start przed oknem, koniec
+            # w oknie) tez trafia do wyniku; wpis calodzienny liczy sie od 00:00.
+            if _as_datetime(ev.end) > start_date and _as_datetime(ev.start) < end_date:
+                out.append(ev)
         return out
 
 
