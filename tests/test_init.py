@@ -94,7 +94,11 @@ async def test_setup_retries_on_auth_failure(hass: HomeAssistant, mock_config_en
     ) as client_cls:
         instance = client_cls.return_value
         instance.username = "test_user"
-        instance.async_authenticate = AsyncMock(return_value=False)
+        from custom_components.librus_apix import LibrusTransientError
+
+        instance.async_authenticate = AsyncMock(
+            side_effect=LibrusTransientError("login failed")
+        )
 
         result = await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()

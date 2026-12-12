@@ -435,20 +435,27 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Called by HA on the first refresh. If Librus is in maintenance,
         ConfigEntryNotReady triggers HA's exponential-backoff retry.
         """
-        from . import LibrusMaintenanceError
+        from . import LibrusAuthError, LibrusMaintenanceError, LibrusTransientError
 
         try:
-            auth_ok = await self.client.async_authenticate()
+            await self.client.async_authenticate()
         except LibrusMaintenanceError as err:
             raise ConfigEntryNotReady(
                 f"Librus is in maintenance mode for {self.client.username}. "
                 "HA will retry automatically."
             ) from err
-        if not auth_ok:
+        except LibrusTransientError as err:
+            # Setup bez cache: nie mamy z czego pokazac danych, wiec ponawiamy.
             raise ConfigEntryNotReady(
                 f"Failed to log in to Librus for {self.client.username} "
-                "(possible Librus maintenance). HA will retry automatically."
-            )
+                f"({err}). HA will retry automatically."
+            ) from err
+        except LibrusAuthError as err:
+            self._create_issue_auth_failed()
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN,
+                translation_key="auth_failed",
+            ) from err
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch fresh data from the Librus API."""
@@ -485,10 +492,11 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "lesson_topics": self.client.async_get_completed_lessons,
             }
             humanize = self._opt_humanize()
-            order = (
-                random_endpoint_order(self._rng, list(fetchers))
-                if humanize
-                else list(fetchers)
+            # Cykl zaczyna sie od informacji o uczniu (jak wejscie na strone po
+            # zalogowaniu) — to tez walidacja sesji; reszta w losowej kolejnosci.
+            rest = [name for name in fetchers if name != "student_info"]
+            order = ["student_info"] + (
+                random_endpoint_order(self._rng, rest) if humanize else rest
             )
             _LOGGER.debug(
                 "Refresh fetch order (humanize=%s): %s", humanize, order

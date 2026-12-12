@@ -30,7 +30,12 @@ from librus_apix import urls as librus_urls
 from librus_apix.announcements import get_announcements
 from librus_apix.attendance import get_attendance, get_attendance_frequency
 from librus_apix.client import Client, Token, new_client
-from librus_apix.exceptions import MaintananceError, TokenError
+from librus_apix.exceptions import (
+    AuthorizationError,
+    MaintananceError,
+    TokenError,
+    TokenKeyError,
+)
 from librus_apix.grades import get_grades
 from librus_apix.homework import get_homework
 from librus_apix.messages import get_max_page_number, get_received
@@ -276,6 +281,14 @@ class LibrusMaintenanceError(Exception):
     """
 
 
+class LibrusTransientError(Exception):
+    """Chwilowy problem z logowaniem (siec, zly format odpowiedzi, backoff).
+
+    Nie liczy sie jako odrzucenie hasla: `_with_retry` zwraca wtedy None
+    i koordynator zostaje przy danych z cache.
+    """
+
+
 _DESCRIPTIVE_DESC_KEYS = (
     "Ocena", "Przedmiot", "Obszar oceniania", "Umiejętność",
     "Data", "Nauczyciel", "Dodał", "Kategoria", "Poprawa oceny", "Komentarz",
@@ -502,6 +515,22 @@ _GATEWAY_NOTE_CATEGORIES = f"{librus_urls.GATEWAY_API_URL}/2.0/Notes/Categories"
 _NOTE_KINDS = {0: "negative", 1: "positive", 2: "neutral"}
 
 
+def _refresh_oauth(client: Client) -> None:
+    """`refresh_oauth()` z odrzuceniem jako TokenError (-> logika `_with_retry`)."""
+    try:
+        client.refresh_oauth()  # cookie oauth_token wymagane przez gateway API
+    except AuthorizationError as err:
+        raise TokenError(f"Gateway API: oauth refresh rejected: {err}") from err
+
+
+def _gateway_get(client: Client, url: str) -> Any:
+    """GET na gateway API; HTTP 401 to TokenError, nie "pusta odpowiedz"."""
+    response = client.get(url)
+    if getattr(response, "status_code", None) == 401:
+        raise TokenError(f"Gateway API: HTTP 401 for {url}")
+    return response
+
+
 def _gateway_lookup(
     client: Client, url: str, key: str, label: Callable[[dict], str]
 ) -> dict[Any, str]:
@@ -646,8 +675,22 @@ def _current_semester() -> int:
     return 1 if m >= 9 else 2
 
 
+# Etykiety `_with_retry`, ktorych "Brak dostepu" nie blokuje: uslugi na zadanie
+# (uzytkownik chce wynik) i strona informacji o uczniu (sonda sesji).
+_NO_BLOCK_LABELS = frozenset({
+    "message_content", "attachment", "list_messages", "student information",
+})
+
+
 class LibrusApiClient:
     """Class to interface with the Librus API."""
+
+    # Blokada ponownego logowania po odrzuceniu hasla (s): 5 min, x2, max 2 h.
+    AUTH_BACKOFF_START = 300
+    AUTH_BACKOFF_MAX = 7200
+    # Blokada modulu bez dostepu (s): pierwszy raz godzina, przy powtorce doba.
+    NO_ACCESS_FIRST = 3600
+    NO_ACCESS_REPEAT = 24 * 3600
 
     def __init__(
         self,
@@ -674,6 +717,12 @@ class LibrusApiClient:
         self._client: Client | None = None
         self._token: Any | None = None
         self._auth_lock = asyncio.Lock()
+        # Odrzucone hasla z rzedu i moment (monotonic) konca blokady logowania.
+        self._auth_failures = 0
+        self._auth_blocked_until = 0.0
+        # Moduly bez dostepu: etykieta -> koniec blokady (monotonic) i licznik.
+        self._no_access: dict[str, float] = {}
+        self._no_access_count: dict[str, int] = {}
         self._rng = rng or random.Random()
         # Konto bez modulu ocen (LukMaverick/LibrusSynergiaHA#10) — loguj raz.
         self._grades_module_missing = False
@@ -722,8 +771,23 @@ class LibrusApiClient:
         close_client(self._client)
 
     async def async_authenticate(self) -> bool:
-        """Authenticate with Librus API."""
+        """Zaloguj do Librusa; porazke zglasza wyjatkiem.
+
+        - `LibrusMaintenanceError` — przerwa serwisowa (nie liczona).
+        - `LibrusTransientError` — siec/zly format odpowiedzi/blokada backoffem
+          (nie liczone; stare dane zostaja).
+        - `LibrusAuthError` — drugie z rzedu odrzucenie hasla.
+        Pierwsze odrzucenie hasla tez daje `LibrusTransientError`, ale uruchamia
+        backoff (5 min, x2, max 2 h) — kolejna proba logowania jest dopiero po nim.
+        """
         async with self._auth_lock:
+            now = time.monotonic()
+            if now < self._auth_blocked_until:
+                _LOGGER.debug(
+                    "Pomijam logowanie %s po odrzuceniu hasla (ponowna proba za %d s)",
+                    self.username, int(self._auth_blocked_until - now),
+                )
+                raise LibrusTransientError("login blocked by backoff")
             try:
                 # Patch headers before initial token fetch too — the very
                 # first request to /OAuth/Authorization uses urls.HEADERS.
@@ -733,8 +797,6 @@ class LibrusApiClient:
                 self._token = await loop.run_in_executor(
                     None, self._client.get_token, self.username, self.password
                 )
-                _LOGGER.debug("Authentication successful for %s", self.username)
-                return True
             except MaintananceError as err:
                 _LOGGER.warning(
                     "Librus is in maintenance mode for %s — will not trigger reauth",
@@ -742,75 +804,119 @@ class LibrusApiClient:
                 )
                 self._reset_auth()
                 raise LibrusMaintenanceError("Librus maintenance") from err
-            except Exception:
-                _LOGGER.exception("Authentication failed")
+            except (AuthorizationError, TokenKeyError) as err:
+                self._auth_failures += 1
+                backoff = min(
+                    self.AUTH_BACKOFF_START * 2 ** (self._auth_failures - 1),
+                    self.AUTH_BACKOFF_MAX,
+                )
+                self._auth_blocked_until = time.monotonic() + backoff
                 self._reset_auth()
-                return False
+                _LOGGER.error(
+                    "Librus odrzucil logowanie %s (%d z rzedu, kolejna proba za %d min): %s",
+                    self.username, self._auth_failures, backoff // 60, err,
+                )
+                if self._auth_failures >= 2:
+                    raise LibrusAuthError("Librus rejected the credentials twice") from err
+                raise LibrusTransientError("credentials rejected once") from err
+            except Exception as err:  # noqa: BLE001 — siec, JSON, nieznany format
+                self._reset_auth()
+                _LOGGER.warning(
+                    "Logowanie do Librusa nie powiodlo sie (%s: %s) — nie liczone",
+                    type(err).__name__, err,
+                )
+                _LOGGER.debug("Login failure traceback", exc_info=True)
+                raise LibrusTransientError(str(err)) from err
+            self._auth_failures = 0
+            self._auth_blocked_until = 0.0
+            _LOGGER.debug("Authentication successful for %s", self.username)
+            return True
+
+    def _block_no_access(self, label: str) -> None:
+        """Pomijaj modul `label`: godzine przy pierwszym razie, dobe przy powtorce."""
+        count = self._no_access_count.get(label, 0) + 1
+        self._no_access_count[label] = count
+        duration = self.NO_ACCESS_FIRST if count == 1 else self.NO_ACCESS_REPEAT
+        self._no_access[label] = time.monotonic() + duration
+        if count == 1:
+            _LOGGER.info(
+                "Konto %s nie ma dostepu do modulu '%s' (Librus: Brak dostepu "
+                "przy dzialajacej sesji) — pomijam go na %d min",
+                self.username, label, duration // 60,
+            )
+        else:
+            _LOGGER.debug("Nadal brak dostepu do modulu '%s' — kolejne %d h", label, duration // 3600)
 
     async def _with_retry(
         self,
         label: str,
         work: Callable[[Client], T],
     ) -> T | None:
-        """Run a sync librus-apix call with auth retry.
+        """Run a sync librus-apix call with auth handling.
 
         `work` runs in the default executor. Behaviour:
 
-        - On TokenError (or auth returning False): we re-authenticate and
-          try once more. After the second TokenError we raise
-          LibrusAuthError — the coordinator translates it into
-          ConfigEntryAuthFailed so HA starts a reauth flow.
-        - On any other exception we log and return None — that's treated
-          as transient failure and the coordinator falls back to cache.
+        - Aktywna blokada modulu (patrz nizej) -> None bez zapytania.
+        - Przerwa serwisowa / chwilowy blad logowania -> None, nie liczone.
+        - TokenError na kliencie sprzed tego wywolania: wygasla sesja —
+          re-login i jedna ponowna proba.
+        - TokenError na kliencie, ktory to wywolanie wlasnie zalogowalo: sonda
+          sesji. Martwa -> LibrusAuthError (koordynator: reauth); dziala ->
+          "Brak dostepu" do modulu: None i blokada (nie dla uslug na zadanie).
+        - Kazdy inny wyjatek (np. ParseError, timeout) -> None, bez resetu
+          logowania i bez ponowienia; koordynator zostaje przy cache.
         """
-        auth_failures = 0
+        until = self._no_access.get(label)
+        if until is not None:
+            if time.monotonic() < until:
+                return None
+            del self._no_access[label]  # licznik zostaje: powtorka = doba
+
+        fresh_client: Client | None = None
         for attempt in range(2):
+            client: Client | None = None
             try:
                 if not self._client or not self._token:
-                    try:
-                        auth_ok = await self.async_authenticate()
-                    except LibrusMaintenanceError:
-                        _LOGGER.info(
-                            "Librus maintenance — skipping auth failure counter for %s",
-                            label,
-                        )
-                        return None
-                    if not auth_ok:
-                        auth_failures += 1
-                        if auth_failures >= 2:
-                            raise LibrusAuthError(
-                                f"Authentication failed twice fetching {label}"
-                            )
-                        continue
+                    await self.async_authenticate()
+                    fresh_client = self._client
+                client = self._client
                 # Apply browser-like headers before every request — the
                 # library uses a global `urls.HEADERS` dict, so we patch
                 # it idempotently per call.
                 self._apply_headers()
                 loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(None, work, self._client)
-            except TokenError:
-                _LOGGER.warning(
-                    "Token expired fetching %s (attempt %d/2), re-authenticating...",
-                    label, attempt + 1,
-                )
-                self._reset_auth()
-                if attempt == 1:
-                    _LOGGER.error(
-                        "TokenError persisted after re-auth fetching %s — "
-                        "treating as auth failure", label,
-                    )
-                    raise LibrusAuthError(
-                        f"Token expired persistently fetching {label}"
-                    )
+                result = await loop.run_in_executor(None, work, client)
+                self._no_access_count.pop(label, None)
+                return result
+            except LibrusMaintenanceError:
+                _LOGGER.info("Librus maintenance — skipping %s", label)
+                return None
+            except LibrusTransientError as err:
+                _LOGGER.debug("Chwilowy blad logowania przy %s: %s", label, err)
+                return None
             except LibrusAuthError:
                 raise
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to get %s (attempt %d/2)", label, attempt + 1
-                )
-                self._reset_auth()
-                if attempt == 1:
-                    return None
+            except TokenError:
+                if client is None or client is not fresh_client:
+                    _LOGGER.warning(
+                        "Token expired fetching %s (attempt %d/2), re-authenticating...",
+                        label, attempt + 1,
+                    )
+                    self._reset_auth()
+                    continue
+                loop = asyncio.get_running_loop()
+                if not await loop.run_in_executor(None, _token_still_valid, client):
+                    self._reset_auth()
+                    raise LibrusAuthError(
+                        f"Session invalid right after login fetching {label}"
+                    )
+                if label not in _NO_BLOCK_LABELS:
+                    self._block_no_access(label)
+                return None
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Failed to get %s: %s: %s", label, type(err).__name__, err)
+                _LOGGER.debug("Traceback for failed %s", label, exc_info=True)
+                return None
         return None
 
     async def async_get_behavior(self) -> dict[str, Any] | None:
@@ -1341,9 +1447,9 @@ class LibrusApiClient:
         """
 
         def _work(client: Client) -> list[dict[str, Any]] | None:
-            client.refresh_oauth()  # cookie oauth_token wymagane przez gateway API
+            _refresh_oauth(client)
             try:
-                payload = client.get(_GATEWAY_NOTES).json()
+                payload = _gateway_get(client, _GATEWAY_NOTES).json()
             except ValueError:
                 payload = None
             notes = payload.get("Notes") if isinstance(payload, dict) else None
@@ -1377,9 +1483,9 @@ class LibrusApiClient:
         """
 
         def _work(client: Client) -> dict[str, Any] | None:
-            client.refresh_oauth()  # cookie oauth_token wymagane przez gateway API
+            _refresh_oauth(client)
             try:
-                payload = client.get(librus_urls.GATEWAY_API_ATTENDANCE).json()
+                payload = _gateway_get(client, librus_urls.GATEWAY_API_ATTENDANCE).json()
             except ValueError:
                 payload = None
             attendances = payload.get("Attendances") if isinstance(payload, dict) else None
