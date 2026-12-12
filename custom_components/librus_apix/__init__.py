@@ -37,6 +37,7 @@ from librus_apix.messages import get_max_page_number, get_received
 from librus_apix.schedule import get_schedule
 from librus_apix.student_information import get_student_information
 from librus_apix.timetable import get_timetable
+import requests
 from requests.cookies import RequestsCookieJar
 
 from ._data_store import LibrusDataStore
@@ -60,6 +61,9 @@ from .humanize import build_headers, pick_user_agent
 T = TypeVar("T")
 
 _LOGGER = logging.getLogger(__name__)
+
+# (connect, read) w sekundach dla kazdego zapytania do Librusa.
+_REQUEST_TIMEOUT = (10, 30)
 
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PL_DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
@@ -594,7 +598,32 @@ def isolated_client() -> Client:
     """
     client = new_client(token=Token())
     client.cookies = RequestsCookieJar()
+    session = client._session
+    orig_request = session.request
+
+    def _request(method: str, url: str, **kwargs: Any) -> Any:
+        # Bez timeoutu jedno zawieszone polaczenie blokuje odswiezanie do
+        # restartu HA (requests domyslnie czeka bez limitu).
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = _REQUEST_TIMEOUT
+        return orig_request(method, url, **kwargs)
+
+    session.request = _request
+    # Biblioteka owija kazde zapytanie w `with self._session as s`, co zamyka
+    # pule polaczen po kazdym GET-cie. No-op daje keep-alive w obrebie cyklu;
+    # prawdziwe zamkniecie robi close_client() na koncu cyklu.
+    session.close = lambda: None
     return client
+
+
+def close_client(client: Client | None) -> None:
+    """Zamknij pule polaczen klienta (prawdziwe `Session.close`, nie no-op)."""
+    if client is None:
+        return
+    try:
+        requests.Session.close(client._session)
+    except Exception:  # noqa: BLE001 — sprzatanie nie moze przerwac cyklu
+        _LOGGER.debug("Closing Librus connections failed", exc_info=True)
 
 
 def _token_still_valid(client: Client) -> bool:
@@ -684,8 +713,13 @@ class LibrusApiClient:
 
     def _reset_auth(self) -> None:
         """Reset authentication state to force re-authentication on next call."""
+        close_client(self._client)
         self._client = None
         self._token = None
+
+    def close_connections(self) -> None:
+        """Zamknij pule polaczen po cyklu; sesja i token zostaja."""
+        close_client(self._client)
 
     async def async_authenticate(self) -> bool:
         """Authenticate with Librus API."""
@@ -1846,4 +1880,7 @@ def _remove_obsolete_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def async_unload_entry(hass: HomeAssistant, entry: LibrusConfigEntry) -> bool:
     """Unload a config entry. runtime_data is cleaned up by HA automatically."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        entry.runtime_data.client.close_connections()
+    return unload_ok

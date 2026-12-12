@@ -758,6 +758,10 @@ class LibrusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
         except Exception as err:
             raise UpdateFailed(f"Librus API error: {err}") from err
+        finally:
+            # Pule polaczen zyja tylko w obrebie cyklu — po 2 h przerwy
+            # i tak bylyby martwe.
+            self.client.close_connections()
 
     def consume_pending_event(self, key: str) -> dict[str, Any] | None:
         """Pop and return the latest payload for `key` (or None).

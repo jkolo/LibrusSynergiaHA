@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import config_validation as cv
 
-from . import isolated_client
+from . import close_client, isolated_client
 from .const import (
     DEFAULT_BASE_MINUTES,
     DEFAULT_HUMANIZE,
@@ -58,6 +58,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     username = data[CONF_USERNAME]
     password = data[CONF_PASSWORD]
 
+    client = None
     try:
         loop = asyncio.get_running_loop()
         client = await loop.run_in_executor(None, isolated_client)
@@ -71,6 +72,8 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     except Exception as ex:
         _LOGGER.exception("Authentication error during config flow")
         raise ValueError("Cannot connect") from ex
+    finally:
+        close_client(client)
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
