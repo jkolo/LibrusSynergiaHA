@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import email.message
 import hashlib
 import html as html_lib
 import logging
@@ -15,6 +16,7 @@ from datetime import date as _date, datetime as _dt, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypeVar
+from urllib.parse import urljoin, urlsplit
 
 import uuid
 
@@ -895,6 +897,54 @@ def _attendance_stats(
             for name, (p, t) in sorted(subjects.items())
         },
     }
+
+
+_ATTACHMENT_PATH_RE = re.compile(r"^/wiadomosci/pobierz_zalacznik/\d+/\d+$")
+_ATTACHMENT_MAX_REDIRECTS = 3
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+class AttachmentDownloadError(Exception):
+    """Pobranie zalacznika przerwane (obcy host, HTML zamiast pliku, petla)."""
+
+
+def attachment_path(attachment_url: str) -> str | None:
+    """Sciezka zalacznika Librusa albo None, gdy adres jest inny.
+
+    Dopuszczamy tylko `/wiadomosci/pobierz_zalacznik/<id>/<id>` (z prefiksem
+    `https://synergia.librus.pl` albo bez) — nic wiecej nie opusci Home Assistant
+    z ciasteczkami sesji.
+    """
+    path = attachment_url.strip()
+    prefix = librus_urls.BASE_URL
+    if path.startswith(prefix):
+        path = path[len(prefix):]
+    return path if _ATTACHMENT_PATH_RE.fullmatch(path) else None
+
+
+def _is_librus_url(url: str) -> bool:
+    """True tylko dla https i hosta librus.pl albo *.librus.pl."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and (host == "librus.pl" or host.endswith(".librus.pl"))
+
+
+def _attachment_filename(content_disposition: str, path: str) -> str:
+    """Nazwa pliku z Content-Disposition (takze RFC 2231), bez sciezek i `..`."""
+    name = ""
+    if content_disposition:
+        msg = email.message.Message()
+        msg["Content-Disposition"] = content_disposition
+        name = msg.get_filename() or ""
+        try:
+            # requests dekoduje naglowki jako latin-1; Librus wysyla surowe UTF-8.
+            name = name.encode("latin-1").decode("utf-8")
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            pass
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name)
+    name = re.sub(r"\.{2,}", ".", name).strip().lstrip(".")
+    return name or path.rsplit("/", 1)[-1] or "attachment"
 
 
 def isolated_client() -> Client:
@@ -2074,48 +2124,73 @@ class LibrusApiClient:
 
 
     async def async_download_attachment(self, attachment_url: str) -> dict[str, Any] | None:
-        """Pobierz załącznik przez sesję Librusa i zwróć jako base64."""
+        """Pobierz zalacznik przez sesje Librusa i zwroc jako base64.
+
+        Adres musi byc sciezka `/wiadomosci/pobierz_zalacznik/<id>/<id>`; inny
+        konczy sie `None` bez zadnego zapytania. Przekierowania sa sledzone
+        recznie i tylko po HTTPS do hostow `*.librus.pl`.
+        """
+        path = attachment_path(attachment_url)
+        if path is None:
+            _LOGGER.warning("Refusing to download attachment from unexpected URL")
+            return None
+
         def _work(client: Client) -> dict[str, Any]:
             import base64
-            import os
             import time as _time
             from urllib.parse import urlparse, parse_qs
             import librus_apix.urls as _urls
 
-            full_url = (
-                _urls.BASE_URL + attachment_url
-                if attachment_url.startswith("/")
-                else attachment_url
-            )
+            full_url = _urls.BASE_URL + path
 
-            # Przygotuj sesję z odpowiednimi cookies — Client.get() nie obsługuje kwargs
+            # Przygotuj sesje z odpowiednimi cookies — Client.get() nie obsluguje kwargs
             client.cookies.update(client.token.access_cookies())
             session = client._session
             session.headers = _urls.HEADERS
             session.cookies = client.cookies
 
-            # allow_redirects=False — Librus zwraca 302 do CSTryToDownload
+            def _request(method: str, url: str, **kwargs: Any) -> Any:
+                """Zapytanie z recznym sledzeniem przekierowan (<= 3, tylko librus.pl)."""
+                response = None
+                for _hop in range(_ATTACHMENT_MAX_REDIRECTS + 1):
+                    if not _is_librus_url(url):
+                        raise AttachmentDownloadError("host spoza librus.pl")
+                    response = getattr(session, method)(
+                        url, proxies=client.proxy, allow_redirects=False, **kwargs
+                    )
+                    if response.status_code not in _REDIRECT_CODES:
+                        return response
+                    location = response.headers.get("Location", "")
+                    if not location:
+                        return response
+                    url = urljoin(url, location)
+                    method, kwargs = "get", {}
+                raise AttachmentDownloadError("za duzo przekierowan")
+
+            # Librus zwraca 302 do CSTryToDownload — sprawdzamy go sami.
             response = session.get(full_url, proxies=client.proxy, allow_redirects=False)
 
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get("Location", "")
+            if response.status_code in _REDIRECT_CODES:
+                location = urljoin(full_url, response.headers.get("Location", ""))
+                if not _is_librus_url(location):
+                    raise AttachmentDownloadError("host spoza librus.pl")
 
                 if "CSTryToDownload" in location or "singleUseKey" in location:
                     parsed = urlparse(location)
                     key = parse_qs(parsed.query).get("singleUseKey", [None])[0]
 
                     # Krok 1: GET CSTryToDownload — inicjuje pobieranie po stronie serwera
-                    r_try = session.get(location, proxies=client.proxy)
+                    r_try = _request("get", location)
 
                     if not key:
                         m = re.search(r'singleUseKey\s*=\s*["\']([^"\']+)["\']', r_try.text)
                         key = m.group(1) if m else None
 
                     if key:
-                        # Krok 2: Poll CSCheckKey do "ready" (max 10 prób, 0.5s przerwa)
+                        # Krok 2: Poll CSCheckKey do "ready" (max 10 prob, 0.5s przerwa)
                         check_url = "https://sandbox.librus.pl/index.php?action=CSCheckKey"
                         for _ in range(10):
-                            r_check = session.post(check_url, data={"singleUseKey": key}, proxies=client.proxy)
+                            r_check = _request("post", check_url, data={"singleUseKey": key})
                             try:
                                 if r_check.json().get("status") == "ready":
                                     break
@@ -2125,46 +2200,45 @@ class LibrusApiClient:
 
                         # Krok 3: GET CSDownload
                         download_url = location.replace("CSTryToDownload", "CSDownload")
-                        response = session.get(download_url, proxies=client.proxy)
+                        response = _request("get", download_url)
                     else:
                         response = r_try
 
                 elif "GetFile" in location:
-                    response = session.get(location.rstrip("/") + "/get", proxies=client.proxy)
+                    response = _request("get", location.rstrip("/") + "/get")
                 else:
-                    response = session.get(location, proxies=client.proxy)
-            else:
-                if response.status_code != 200:
-                    response = session.get(full_url, proxies=client.proxy)
+                    response = _request("get", location)
+            elif response.status_code != 200:
+                response = _request("get", full_url)
 
             content_type = (
                 response.headers.get("Content-Type", "application/octet-stream")
                 .split(";")[0]
                 .strip()
             )
-            cd = response.headers.get("Content-Disposition", "")
-            filename = ""
-            if "filename=" in cd:
-                raw = cd.split("filename=")[-1].strip().strip("\"'")
-                try:
-                    filename = raw.encode("latin-1").decode("utf-8")
-                except (UnicodeDecodeError, UnicodeEncodeError):
-                    filename = raw
-            if not filename:
-                filename = os.path.basename(attachment_url.split("?")[0]) or "attachment"
+            body = response.content
+            if content_type.lower() == "text/html" or body.lstrip()[:15].lower().startswith(
+                (b"<html", b"<!doctype")
+            ):
+                # Strona logowania albo bledu zamiast pliku.
+                raise AttachmentDownloadError("odpowiedz HTML zamiast pliku")
 
-            _LOGGER.debug("Pobrano załącznik %s (%s, %d B)", filename, content_type, len(response.content))
+            filename = _attachment_filename(
+                response.headers.get("Content-Disposition", ""), path
+            )
+
+            _LOGGER.debug("Pobrano zalacznik %s (%s, %d B)", filename, content_type, len(body))
 
             return {
                 "filename": filename,
                 "content_type": content_type,
-                "data": base64.b64encode(response.content).decode("utf-8"),
+                "data": base64.b64encode(body).decode("utf-8"),
             }
 
         try:
             return await self._with_retry("attachment", _work)
         except Exception as exc:
-            _LOGGER.warning("Could not download attachment %s: %s", attachment_url, exc)
+            _LOGGER.warning("Could not download attachment %s: %s", path, exc)
             return None
         finally:
             self.close_connections()
@@ -2334,6 +2408,11 @@ def _setup_services(hass: HomeAssistant) -> None:
         entry_id: str = call.data["entry"]
         attachment_url: str = call.data["attachment_url"]
         coordinator = _resolve_coordinator(entry_id)
+        if attachment_path(attachment_url) is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_attachment_url",
+            )
         result = await coordinator.client.async_download_attachment(attachment_url)
         if result is None:
             raise ServiceValidationError(

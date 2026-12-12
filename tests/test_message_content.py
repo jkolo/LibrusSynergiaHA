@@ -42,8 +42,8 @@ async def test_fetch_content_passes_attachments(hass, loaded_entry, mock_librus_
         "date": "2025-11-01",
         "content": "<p>Treść</p>",
         "attachments": [
-            {"name": "protokol.pdf", "url": "/wiadomosci/1/5/111/pobierz/777"},
-            {"name": "agenda.docx", "url": "/wiadomosci/1/5/111/pobierz/888"},
+            {"name": "protokol.pdf", "url": "/wiadomosci/pobierz_zalacznik/111/777"},
+            {"name": "agenda.docx", "url": "/wiadomosci/pobierz_zalacznik/111/888"},
         ],
     })
 
@@ -58,7 +58,7 @@ async def test_fetch_content_passes_attachments(hass, loaded_entry, mock_librus_
     assert "attachments" in result
     assert len(result["attachments"]) == 2
     assert result["attachments"][0]["name"] == "protokol.pdf"
-    assert result["attachments"][0]["url"] == "/wiadomosci/1/5/111/pobierz/777"
+    assert result["attachments"][0]["url"] == "/wiadomosci/pobierz_zalacznik/111/777"
     assert result["attachments"][1]["name"] == "agenda.docx"
 
 
@@ -121,7 +121,7 @@ async def test_download_attachment_returns_base64(hass, loaded_entry, mock_libru
         DOMAIN, "download_attachment",
         {
             "entry": loaded_entry.entry_id,
-            "attachment_url": "/wiadomosci/1/5/111/pobierz/777",
+            "attachment_url": "/wiadomosci/pobierz_zalacznik/111/777",
         },
         blocking=True,
         return_response=True,
@@ -132,7 +132,7 @@ async def test_download_attachment_returns_base64(hass, loaded_entry, mock_libru
     assert result["content_type"] == "application/pdf"
     assert result["data"] == "JVBERi0xLjQ="
     mock_librus_client.async_download_attachment.assert_called_once_with(
-        "/wiadomosci/1/5/111/pobierz/777"
+        "/wiadomosci/pobierz_zalacznik/111/777"
     )
 
 
@@ -147,7 +147,7 @@ async def test_download_attachment_client_failure_raises(
             DOMAIN, "download_attachment",
             {
                 "entry": loaded_entry.entry_id,
-                "attachment_url": "/wiadomosci/1/5/111/pobierz/999",
+                "attachment_url": "/wiadomosci/pobierz_zalacznik/111/999",
             },
             blocking=True,
             return_response=True,
@@ -166,3 +166,22 @@ async def test_download_attachment_unknown_entry_raises(hass, loaded_entry):
             blocking=True,
             return_response=True,
         )
+
+
+async def test_download_attachment_foreign_url_rejected(hass, loaded_entry, mock_librus_client):
+    """Adres spoza /wiadomosci/pobierz_zalacznik/ jest odrzucany przed klientem."""
+    mock_librus_client.async_download_attachment = AsyncMock()
+    for url in (
+        "https://evil.example/wiadomosci/pobierz_zalacznik/1/2",
+        "/uczen/index",
+        "/wiadomosci/pobierz_zalacznik/1/2/../3",
+        "/wiadomosci/pobierz_zalacznik/a/2",
+    ):
+        with pytest.raises(ServiceValidationError) as err:
+            await hass.services.async_call(
+                DOMAIN, "download_attachment",
+                {"entry": loaded_entry.entry_id, "attachment_url": url},
+                blocking=True, return_response=True,
+            )
+        assert err.value.translation_key == "invalid_attachment_url"
+    mock_librus_client.async_download_attachment.assert_not_called()
